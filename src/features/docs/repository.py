@@ -51,10 +51,9 @@ class DocsRepository(BaseRepository):
         await self.db.flush()
         self.db.add(WorkspaceMember(workspace_id=ws.id, user_id=owner_id, role=WorkspaceRole.OWNER))
         await self.db.flush()
-        await self._create_default_folders(ws.id)
         return ws
 
-    async def _create_default_folders(self, ws_id: uuid.UUID) -> None:
+    async def create_default_folders(self, ws_id: uuid.UUID) -> None:
         self.db.add_all(
             Node(
                 workspace_id=ws_id,

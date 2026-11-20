@@ -137,6 +137,7 @@ class KnowledgeNode(BaseModel):
     title: str
     version: int
     shared: bool = False
+    feature_id: uuid.UUID | None = None
     updated_at: datetime
     updated_by: uuid.UUID | None = None
 

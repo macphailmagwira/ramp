@@ -287,7 +287,7 @@ class GitHubRepositoryService:
 
         docs_repo = DocsRepository(self.repo_repo.db)
         if await docs_repo.get_workspace_for_repo(repo.id) is None:
-            await DocsService(self.repo_repo.db).create_workspace(
+            workspace = await DocsService(self.repo_repo.db).create_workspace(
                 owner_id=user_id,
                 account_id=account_id,
                 payload=WorkspaceCreate(
@@ -297,6 +297,8 @@ class GitHubRepositoryService:
                 ),
                 connected_repository_id=repo.id,
             )
+            await docs_repo.create_default_folders(workspace.id)
+            await self.repo_repo.db.commit()
 
         scan_repository_task.delay( # type: ignore[attr-defined]
             connected_repo_id=str(repo.id),

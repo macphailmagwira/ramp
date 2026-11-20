@@ -8,6 +8,7 @@ from src.features.docs.models import (  # noqa: F401
     Workspace,
     WorkspaceMember,
 )
+from src.features.feature.models import Feature  # noqa: F401
 from src.features.github.models import (
     ConnectedRepository,  # noqa: F401
     FileDependency,  # noqa: F401

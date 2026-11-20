@@ -77,6 +77,9 @@ class Node(BaseDbModelMixin, Base):
     shared: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False
     )
+    feature_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("feature.id", ondelete="SET NULL"), index=True, nullable=True
+    )
 
 
 class NodeContent(Base):

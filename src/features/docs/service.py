@@ -389,6 +389,7 @@ def _node_response(node: Node) -> KnowledgeNode:
         title=node.title,
         version=node.version,
         shared=node.shared,
+        feature_id=node.feature_id,
         updated_at=node.updated_at,
         updated_by=node.updated_by,
     )
