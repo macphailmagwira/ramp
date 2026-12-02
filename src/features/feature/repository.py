@@ -3,7 +3,7 @@ import uuid
 from sqlalchemy import select
 
 from src.common.base_repository import BaseRepository
-from src.features.docs.enums import NodeType
+from src.features.docs.enums import FeatureFileType, NodeType
 from src.features.docs.models import DocVersion, Node, NodeContent
 from src.features.docs.repository import DEFAULT_FOLDER_LABELS
 from src.features.feature.models import Feature
@@ -49,6 +49,7 @@ class FeatureRepository(BaseRepository):
                 version=1,
                 updated_by=user_id,
                 feature_id=feature.id,
+                file_type=FeatureFileType(folder.label),
             )
             self.db.add(node)
             await self.db.flush()

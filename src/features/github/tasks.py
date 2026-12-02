@@ -1,13 +1,15 @@
-import uuid
 import asyncio
 import logging
+import uuid
 
-from src.core.celery_app import app
 from src.config.constants import API_MAIN_LOGGER_NAME_PREFIX
+from src.core.celery_app import app
 from src.db.session import create_worker_session_factory
+from src.features.github.models import PullRequestReview
 from src.features.github.services.scanner_service import RepoScannerService
 
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.scanner.tasks")
+review_logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.review.tasks")
 
 
 @app.task(
@@ -74,3 +76,30 @@ def scan_repository_task(
             str(exc),
         )
         raise self.retry(exc=exc)
+
+
+@app.task(
+    bind=True,
+    name="github.review_pr",
+    max_retries=3,
+    default_retry_delay=60,
+    acks_late=True,
+)
+def review_pr_task(self, review_id: str):
+    review_logger.info("Starting PR review | review=%s", review_id)
+
+    async def _process():
+        async with create_worker_session_factory()() as db:
+            review = await db.get(PullRequestReview, uuid.UUID(review_id))
+            if review is None:
+                review_logger.warning("PR review row not found | review=%s", review_id)
+                return
+            review.status = "running"
+            await db.commit()
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(_process())
+    finally:
+        loop.close()

@@ -5,14 +5,19 @@ from urllib.parse import urlencode
 
 import httpx
 from fastapi import Depends, HTTPException
+from sqlalchemy import select
 
 from src.config import settings
-from src.features.github.models import ConnectedRepository, GitHubOAuthToken
+from src.config.constants import GITHUB_API_BASE, GITHUB_AUTHORIZE_URL, GITHUB_TOKEN_URL
+from src.features.github.models import (
+    ConnectedRepository,
+    GitHubAppInstallation,
+    GitHubOAuthToken,
+)
 from src.features.github.repository import (
     ConnectedRepositoryRepository,
     GitHubOAuthTokenRepository,
 )
-
 from src.features.github.schema import (
     ConnectRepositoryRequestSchema,
     GitHubBranchSchema,
@@ -24,16 +29,9 @@ from src.features.github.schema import (
     GitHubOAuthTokenRetrieveSchema,
     GitHubRepoListSchema,
     GitHubRepoSchema,
-    ConnectedRepositoryRetrieveSchema,
 )
-
+from src.features.github.services.app_service import GitHubAppService
 from src.features.github.tasks import scan_repository_task
-
-
-from src.config.constants import GITHUB_AUTHORIZE_URL, GITHUB_TOKEN_URL, GITHUB_API_BASE
-
-
-
 
 # ---------------------------------------------------------------------------
 # OAuth Flow Service
@@ -175,14 +173,28 @@ class GitHubRepositoryService:
         self.token_repo = token_repository
         self.repo_repo = repo_repository
 
-    async def _get_access_token(self, user_id: uuid.UUID) -> str:
+    async def get_access_token(
+        self, user_id: uuid.UUID, account_id: uuid.UUID | None = None
+    ) -> str:
         token = await self.token_repo.get_by_user_id(user_id=user_id)
-        if not token:
-            raise HTTPException(
-                status_code=401,
-                detail="GitHub account not connected. Please complete OAuth flow first.",
-            )
-        return token.access_token
+        if token:
+            return token.access_token
+        if account_id:
+            installation = (
+                await self.token_repo.db.execute(
+                    select(GitHubAppInstallation).where(
+                        GitHubAppInstallation.account_id == account_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if installation:
+                return await GitHubAppService().get_installation_token(
+                    installation.installation_id
+                )
+        raise HTTPException(
+            status_code=401,
+            detail="GitHub not connected. Install the GitHub App or connect GitHub OAuth.",
+        )
 
     def _build_headers(self, access_token: str) -> dict:
         return {
@@ -202,7 +214,7 @@ class GitHubRepositoryService:
         Fetch the user's GitHub repositories using their stored OAuth token.
         Supports pagination and visibility filtering.
         """
-        access_token = await self._get_access_token(user_id)
+        access_token = await self.get_access_token(user_id)
 
         params = {
             "visibility": visibility,
@@ -259,7 +271,7 @@ class GitHubRepositoryService:
         account_id: uuid.UUID,
         request: ConnectRepositoryRequestSchema,
     ) -> ConnectedRepository:
-        access_token = await self._get_access_token(user_id)
+        access_token = await self.get_access_token(user_id, account_id)
 
         existing = await self.repo_repo.get_by_account_and_repo(account_id, request.full_name)
         if existing:
@@ -521,49 +533,6 @@ class GitHubRepositoryAccessService:
 
         _raise_for_github_error(response, owner, repo)
         return response.json()
-
-    async def get_repo_comparison(
-        self,
-        user_id: uuid.UUID,
-        owner: str,
-        repo: str,
-        base: str,
-        head: str,
-    ) -> dict:
-        """Compare two refs to check if local is behind remote."""
-        headers = await self._get_headers(user_id)
-
-        async with httpx.AsyncClient() as client:
-            response = await client.get(
-                f"{GITHUB_API_BASE}/repos/{owner}/{repo}/compare/{base}...{head}",
-                headers=headers,
-            )
-
-        _raise_for_github_error(response, owner, repo)
-        return response.json()
-
-        _raise_for_github_error(response, owner, repo)
-
-        data = response.json()
-        if isinstance(data, list):
-            raise HTTPException(status_code=400, detail="Path points to a directory, not a file.")
-
-        raw_content = data.get("content", "")
-        encoding = data.get("encoding", "base64")
-
-        if encoding == "base64":
-            decoded = base64.b64decode(raw_content).decode("utf-8", errors="replace")
-        else:
-            decoded = raw_content
-
-        return GitHubFileContentSchema(
-            path=data["path"],
-            name=data["name"],
-            content=decoded,
-            encoding=encoding,
-            size=data["size"],
-            sha=data["sha"],
-        )
 
 
 # ---------------------------------------------------------------------------

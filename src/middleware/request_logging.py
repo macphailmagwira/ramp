@@ -21,14 +21,10 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
             "url": request.url.path,
             "status_code": response.status_code,
             "process_time_ms": round(process_time, 2),
-            "client_ip": request.client.host if request.client else None
+            "client_ip": request.client.host if request.client else None,
         }
 
-        print(json.dumps(log_data))          
         logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.{__name__}")
         logger.info(json.dumps(log_data))
 
-
         return response
-
- 

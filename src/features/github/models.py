@@ -1,11 +1,21 @@
 import uuid
+from datetime import datetime
 
-from sqlalchemy.orm import Mapped, mapped_column, relationship, mapped_column
-from sqlalchemy import Boolean, ForeignKey, String, Integer, DateTime, func, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.db.base_class import Base
 from src.db.model_mixins import BaseDbModelMixin
-from datetime import datetime
 
 
 class GitHubOAuthToken(BaseDbModelMixin, Base):
@@ -53,6 +63,42 @@ class ConnectedRepository(BaseDbModelMixin, Base):
     tech_stack: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     user: Mapped["User"] = relationship("User")  # noqa: F821
+
+
+
+class GitHubAppInstallation(BaseDbModelMixin, Base):
+    __tablename__ = "github_app_installation"
+
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("account.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    installation_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, unique=True, index=True
+    )
+
+
+
+class PullRequestReview(BaseDbModelMixin, Base):
+    __tablename__ = "pr_review"
+
+    connected_repo_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("connected_repository.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    head_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    delivery_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    title: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    author: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    findings: Mapped[list] = mapped_column(JSONB, default=list)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "connected_repo_id", "pr_number", "head_sha",
+            name="uq_pr_review_repo_pr_sha",
+        ),
+    )
 
 
 

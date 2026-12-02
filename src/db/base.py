@@ -13,7 +13,9 @@ from src.features.github.models import (
     ConnectedRepository,  # noqa: F401
     FileDependency,  # noqa: F401
     FunctionCall,  # noqa: F401
+    GitHubAppInstallation,  # noqa: F401
     GitHubOAuthToken,  # noqa: F401
+    PullRequestReview,  # noqa: F401
     RepositoryFile,  # noqa: F401
     RepositoryFunction,  # noqa: F401
 )

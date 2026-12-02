@@ -1,6 +1,7 @@
 # logging_config.py
 import logging
 import os
+
 from src.config import settings
 
 ENV = settings.ENVIRONMENT.upper()
@@ -10,6 +11,7 @@ ENV_LEVEL_MAP = {
     "STAGING": "INFO",
     "PRODUCTION": "INFO",
 }
+
 
 def configure_logging():
     """Configure the root logger.
@@ -39,7 +41,9 @@ def configure_logging():
         level=log_level,
         format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
     )
+    logging.getLogger().setLevel(log_level)
 
     # Optional noise reduction
     logging.getLogger("uvicorn.access").setLevel("WARNING")
     logging.getLogger("uvicorn.error").setLevel("INFO")
+    logging.getLogger("httpx").setLevel("WARNING")

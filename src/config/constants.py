@@ -14,6 +14,8 @@ PUBLIC_PATHS = [
     "/api/v1/users/login",
     "/api/v1/github/oauth/login",
     "/api/v1/github/oauth/callback",
+    "/api/v1/github/webhook",
+    "/api/v1/github/app/callback",
 ]
 
 SKIP_DB_FETCH_PATHS = [

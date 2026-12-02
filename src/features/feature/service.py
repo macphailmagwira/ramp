@@ -45,12 +45,16 @@ class FeatureService:
             for feature in await self.features.get_all()
         ]
 
+    async def get(self, feature_id: uuid.UUID) -> FeatureResponse:
+        feature = await self.features.get(feature_id)
+        if feature is None:
+            raise HTTPException(status_code=404, detail="Feature not found")
+        return FeatureResponse.model_validate(feature)
+
     async def get_files(self, feature_id: uuid.UUID) -> list[KnowledgeNode]:
         if await self.features.get(feature_id) is None:
             raise HTTPException(status_code=404, detail="Feature not found")
-        return [
-            _file_response(node) for node in await self.features.files(feature_id)
-        ]
+        return [_file_response(node) for node in await self.features.files(feature_id)]
 
 
 def _file_response(node: Node) -> KnowledgeNode:
@@ -66,4 +70,5 @@ def _file_response(node: Node) -> KnowledgeNode:
         updated_at=node.updated_at,
         updated_by=node.updated_by,
         feature_id=node.feature_id,
+        file_type=node.file_type.value if node.file_type else None,
     )

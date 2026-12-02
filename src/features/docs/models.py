@@ -16,7 +16,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from src.db.base_class import Base
 from src.db.model_mixins import BaseDbModelMixin
-from src.features.docs.enums import NodeType, WorkspaceRole
+from src.features.docs.enums import FeatureFileType, NodeType, WorkspaceRole
 
 
 class Workspace(BaseDbModelMixin, Base):
@@ -79,6 +79,15 @@ class Node(BaseDbModelMixin, Base):
     )
     feature_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("feature.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    file_type: Mapped[FeatureFileType | None] = mapped_column(
+        SAEnum(
+            FeatureFileType,
+            name="feature_file_type",
+            values_callable=lambda obj: [e.value for e in obj],
+        ),
+        index=True,
+        nullable=True,
     )
 
 

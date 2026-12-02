@@ -9,6 +9,7 @@ services:
     volumes:
       - .:/app
       - /app/.venv
+      - ./repos:/repos
     ports:
       - "8001:8000"
     env_file:
@@ -94,6 +95,27 @@ services:
       - "6380:6379"
     networks:
       - ramp_network
+
+  kilo:
+    build:
+      context: ./docker
+      dockerfile: Dockerfile.kilo
+    container_name: ramp-kilo
+    command: kilo serve --port 4096 --hostname 0.0.0.0
+    volumes:
+      - ./repos:/repos
+      - ~/.config/kilo:/root/.config/kilo
+      - ~/.local/share/kilo/auth.json:/root/.local/share/kilo/auth.json
+    env_file:
+      - .env
+    networks:
+      - ramp_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:4096/config"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
 volumes:
   postgres_data:

@@ -390,6 +390,7 @@ def _node_response(node: Node) -> KnowledgeNode:
         version=node.version,
         shared=node.shared,
         feature_id=node.feature_id,
+        file_type=node.file_type.value if node.file_type else None,
         updated_at=node.updated_at,
         updated_by=node.updated_by,
     )

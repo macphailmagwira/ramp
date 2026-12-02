@@ -19,12 +19,9 @@ DEFAULT_WORKSPACE_LABEL = "Engineering"
 DEFAULT_WORKSPACE_ICON = "⚙️"
 
 DEFAULT_FOLDER_LABELS = (
-    "Product Requirements",
-    "Technical Designs",
-    "Implementation Plans",
-    "Testing & QA",
-    "Engineering Decisions",
-    "Releases",
+    "Requirements",
+    "Design & Decisions",
+    "Testing",
 )
 
 

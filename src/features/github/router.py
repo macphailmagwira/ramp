@@ -1,14 +1,27 @@
+import hashlib
+import hmac
+import json
+import logging
 import uuid
 from typing import List, Optional
-
-import logging
-import asyncio
 from urllib.parse import urlencode
-from fastapi import APIRouter, Depends, Query, HTTPException
 
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
+from jose import JWTError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette import status
 
+from src.auth.jwt import create_access_token, decode_access_token
+from src.config import settings
+from src.db.session import get_db
+from src.features.github.models import (
+    ConnectedRepository,
+    GitHubAppInstallation,
+    PullRequestReview,
+)
 from src.features.github.schema import (
     ArchitectureGraphSchema,
     ConnectedRepositoryRetrieveSchema,
@@ -18,30 +31,21 @@ from src.features.github.schema import (
     GitHubCommitSchema,
     GitHubFileContentSchema,
     GitHubFileSchema,
-    GitHubOAuthLoginResponseSchema,
-    GitHubRepoListSchema, FlowGraphSchema,
+    GitHubRepoListSchema,
     OverviewResponseSchema,
     ScanStatusResponseSchema,
 )
+from src.features.github.services.app_service import GitHubAppService
 from src.features.github.services.architecture_service import ArchitectureService
 from src.features.github.services.flow_service import FlowService
+from src.features.github.services.overview_service import OverviewService
 from src.features.github.services.service import (
     GitHubOAuthService,
     GitHubRepositoryAccessService,
     GitHubRepositoryService,
 )
-from src.features.github.services.overview_service import OverviewService
-from src.middleware.user_context import get_current_user
-from src.config import settings
-from jose import JWTError
-from src.auth.jwt import decode_access_token, create_access_token
-
-
-
-from sqlalchemy.ext.asyncio import AsyncSession
-from src.db.session import get_db
-from src.features.github.schema import ArchitectureGraphSchema
-from src.features.github.services.architecture_service import ArchitectureService
+from src.features.github.tasks import review_pr_task
+from src.features.user.models import User
 from src.middleware.user_context import get_current_user
 
 logger = logging.getLogger("github.router")
@@ -126,6 +130,195 @@ async def github_oauth_disconnect(
     """Remove the stored GitHub OAuth token for the current user."""
     logger.info("GitHub OAuth disconnect requested for user_id=%s", current_user.id)
     await service.disconnect(user_id=current_user.id)
+
+
+# ---------------------------------------------------------------------------
+# GitHub webhook — receive PR events and queue a review
+# ---------------------------------------------------------------------------
+
+
+@github_router.post(
+    "/webhook",
+    operation_id="githubWebhook",
+    summary="Receive GitHub pull request events",
+)
+async def github_webhook(
+    request: Request,
+    x_hub_signature_256: str = Header(...),
+    x_github_event: str = Header(...),
+    x_github_delivery: str = Header(default=""),
+    db: AsyncSession = Depends(get_db),
+):
+    body = await request.body()
+    secret = settings.GITHUB_WEBHOOK_SECRET
+    if not secret:
+        raise HTTPException(status_code=500, detail="GitHub webhook secret is not configured.")
+    expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, x_hub_signature_256):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+
+    if x_github_event != "pull_request":
+        return {"ok": True}
+
+    payload = json.loads(body)
+    if payload.get("action") not in {"opened", "synchronize", "reopened", "ready_for_review"}:
+        return {"ok": True}
+
+    repo = (
+        await db.execute(
+            select(ConnectedRepository).where(
+                ConnectedRepository.repo_id == str(payload["repository"]["id"]),
+                ConnectedRepository.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+    if not repo:
+        return {"ok": True}
+
+    pr = payload["pull_request"]
+    head_sha = pr["head"]["sha"]
+    review = (
+        await db.execute(
+            select(PullRequestReview).where(
+                PullRequestReview.connected_repo_id == repo.id,
+                PullRequestReview.pr_number == payload["number"],
+                PullRequestReview.head_sha == head_sha,
+            )
+        )
+    ).scalar_one_or_none()
+    if review is None:
+        review = PullRequestReview(
+            connected_repo_id=repo.id,
+            pr_number=payload["number"],
+            head_sha=head_sha,
+            delivery_id=x_github_delivery or None,
+            title=pr.get("title"),
+            author=(pr.get("user") or {}).get("login"),
+        )
+        db.add(review)
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            return {"ok": True}
+        await db.refresh(review)
+        review_pr_task.delay(str(review.id))
+
+    return {"ok": True}
+
+
+@github_router.get(
+    "/app/install-url",
+    operation_id="githubAppInstallUrl",
+    summary="Get the GitHub App installation URL",
+)
+async def github_app_install_url(
+    current_user=Depends(get_current_user),
+):
+    if not settings.GITHUB_APP_SLUG:
+        raise HTTPException(status_code=500, detail="GitHub App slug is not configured.")
+    state = create_access_token(str(current_user.id))
+    return {
+        "url": (
+            f"https://github.com/apps/{settings.GITHUB_APP_SLUG}/installations/new?"
+            f"{urlencode({'state': state})}"
+        )
+    }
+
+
+@github_router.get(
+    "/app/callback",
+    operation_id="githubAppCallback",
+    summary="Save a GitHub App installation",
+)
+async def github_app_callback(
+    installation_id: int = Query(...),
+    state: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        claims = decode_access_token(state)
+        user_id = uuid.UUID(claims["sub"])
+    except (JWTError, KeyError, ValueError):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired state token. Restart the GitHub connect flow.",
+        )
+
+    user = (
+        await db.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
+    if not user or not user.account_id:
+        raise HTTPException(status_code=401, detail="User account not found.")
+
+    installation = (
+        await db.execute(
+            select(GitHubAppInstallation).where(
+                GitHubAppInstallation.installation_id == str(installation_id)
+            )
+        )
+    ).scalar_one_or_none()
+    if installation:
+        installation.account_id = user.account_id
+    else:
+        db.add(
+            GitHubAppInstallation(
+                account_id=user.account_id, installation_id=str(installation_id)
+            )
+        )
+    await db.commit()
+
+    app_token = create_access_token(str(user_id))
+    redirect_url = (
+        f"{settings.FRONTEND_URL}?{urlencode({'github': 'app-connected', 'token': app_token})}"
+    )
+    return RedirectResponse(url=redirect_url)
+
+
+@github_router.get(
+    "/app/status",
+    operation_id="githubAppStatus",
+    summary="Check whether the GitHub App is installed for this account",
+)
+async def github_app_status(
+    current_user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    installation = (
+        await db.execute(
+            select(GitHubAppInstallation).where(
+                GitHubAppInstallation.account_id == current_user.account_id
+            )
+        )
+    ).scalar_one_or_none()
+    return {
+        "is_connected": installation is not None,
+        "github_username": None,
+        "github_user_id": None,
+        "connected_at": installation.created_at.isoformat() if installation else None,
+    }
+
+
+@github_router.get(
+    "/app/repositories",
+    response_model=GitHubRepoListSchema,
+    operation_id="githubAppRepositories",
+    summary="List repositories available to the installed GitHub App",
+)
+async def github_app_repositories(
+    current_user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    installation = (
+        await db.execute(
+            select(GitHubAppInstallation).where(
+                GitHubAppInstallation.account_id == current_user.account_id
+            )
+        )
+    ).scalar_one_or_none()
+    if not installation:
+        raise HTTPException(status_code=401, detail="GitHub App not installed for this account.")
+    return await GitHubAppService().list_repositories(installation.installation_id)
 
 
 # ---------------------------------------------------------------------------
@@ -404,9 +597,10 @@ async def get_scan_status(
     db: AsyncSession = Depends(get_db),
 ):
     """Returns the current scan status and progress percentage."""
-    from src.features.github.models import ConnectedRepository
-    from sqlalchemy import select
     from fastapi import HTTPException
+    from sqlalchemy import select
+
+    from src.features.github.models import ConnectedRepository
 
     result = await db.execute(
         select(ConnectedRepository).where(
@@ -447,13 +641,13 @@ async def rescan_repository(
     repo_id: uuid.UUID,
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    service: GitHubRepositoryService = Depends(),
 ):
     """Triggers a new scan for an already-connected repository."""
-    from src.features.github.models import ConnectedRepository
-    from src.features.github.services.service import GitHubRepositoryService
-    from src.features.github.repository import GitHubOAuthTokenRepository
-    from sqlalchemy import select
     from fastapi import HTTPException
+    from sqlalchemy import select
+
+    from src.features.github.models import ConnectedRepository
 
     result = await db.execute(
         select(ConnectedRepository).where(
@@ -465,10 +659,7 @@ async def rescan_repository(
     if not repo:
         raise HTTPException(status_code=404, detail="Repository not found.")
 
-    token_repo = GitHubOAuthTokenRepository(db)
-    token = await token_repo.get_by_user_id(user_id=current_user.id)
-    if not token:
-        raise HTTPException(status_code=400, detail="GitHub token not found.")
+    access_token = await service.get_access_token(current_user.id, current_user.account_id)
 
     repo.scan_status = "pending"
     repo.scan_progress = 0
@@ -479,7 +670,7 @@ async def rescan_repository(
         connected_repo_id=str(repo.id),
         user_id=str(current_user.id),
         clone_url=repo.clone_url,
-        access_token=token.access_token,
+        access_token=access_token,
         default_branch=repo.default_branch,
     )
     
@@ -502,11 +693,11 @@ async def get_sync_status(
     db: AsyncSession = Depends(get_db),
 ):
     """Check if the remote repository has commits that haven't been scanned yet."""
-    from src.features.github.models import ConnectedRepository
-    from src.features.github.services.service import GitHubRepositoryService
-    from src.features.github.repository import GitHubOAuthTokenRepository
-    from sqlalchemy import select
     from fastapi import HTTPException
+    from sqlalchemy import select
+
+    from src.features.github.models import ConnectedRepository
+    from src.features.github.repository import GitHubOAuthTokenRepository
 
     result = await db.execute(
         select(ConnectedRepository).where(

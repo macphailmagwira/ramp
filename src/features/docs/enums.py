@@ -12,6 +12,12 @@ class NodeType(str, enum.Enum):
     FILE = "file"
 
 
+class FeatureFileType(str, enum.Enum):
+    REQUIREMENTS = "Requirements"
+    DESIGN_DECISIONS = "Design & Decisions"
+    TESTING = "Testing"
+
+
 ROLE_RANK = {
     WorkspaceRole.VIEWER: 1,
     WorkspaceRole.EDITOR: 2,

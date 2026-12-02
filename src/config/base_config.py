@@ -38,6 +38,18 @@ class BaseConfig(BaseSettings):
     GITHUB_APP_NAME: str = "Ramp"
 
     # -----------------------------
+    # GitHub Webhook
+    # -----------------------------
+    GITHUB_WEBHOOK_SECRET: Optional[str] = None
+
+    # -----------------------------
+    # GitHub App
+    # -----------------------------
+    GITHUB_APP_ID: Optional[str] = None
+    GITHUB_APP_SLUG: Optional[str] = None
+    GITHUB_APP_PRIVATE_KEY: Optional[str] = None
+
+    # -----------------------------
     # Redis
     # -----------------------------
     REDIS_URL: Optional[str] = None
@@ -76,6 +88,17 @@ class BaseConfig(BaseSettings):
     API_V1_STR: str = "/api/v1"
     PROJECT_NAME: str = "Ramp API Main"
     FRONTEND_URL: str = "http://localhost:3000"
+
+    # -----------------------------
+    # Kilo headless agent (Docker service)
+    # -----------------------------
+    KILO_BASE_URL: str = "http://kilo:4096"
+    KILO_REPOS_DIR: str = "/repos"
+    KILO_AGENT: str = "ask"
+    KILO_SERVER_USERNAME: str = "kilo"
+    KILO_SERVER_PASSWORD: Optional[str] = None
+    KILO_TIMEOUT_SECONDS: int = 300
+    KILO_MAX_REPO_SIZE_MB: int = 200
 
     # -----------------------------
     # Local JWT Auth (username/password flow)
