@@ -1,9 +1,9 @@
 import json
 import uuid
 from datetime import datetime
-from typing import Any, List, Optional, Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Any, List, Literal, Optional
 
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class GitHubOAuthTokenCreateSchema(BaseModel):
@@ -100,10 +100,18 @@ class ConnectedRepositoryRetrieveSchema(BaseModel):
         return v
 
 
-class ScanStatusResponseSchema(BaseModel):
+class PullRequestReviewRetrieveSchema(BaseModel):
+    id: uuid.UUID
+    connected_repo_id: uuid.UUID
+    repo_full_name: str
+    pr_number: int
+    head_sha: str
+    title: str | None = None
+    author: str | None = None
     status: str
-    progress: int
-    current_step: Optional[str] = None
+    findings_count: int = 0
+    created_at: datetime
+    updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -141,31 +149,6 @@ class GitHubCommitSchema(BaseModel):
     url: str
 
     model_config = ConfigDict(from_attributes=True)
-
-
-class OverviewCommitSchema(BaseModel):
-    sha: str
-    message: str
-    author: str
-    date: str
-    type: str  # 'feat', 'fix', or 'other'
-
-    model_config = ConfigDict(from_attributes=True)
-
-
-class OverviewStatsSchema(BaseModel):
-    files: int
-    folders: int
-    functions: int
-    dependencies: int
-
-
-class OverviewResponseSchema(BaseModel):
-    stats: OverviewStatsSchema
-    recent_commits: List[OverviewCommitSchema]
-    language: Optional[str] = None
-    default_branch: str
-    description: Optional[str] = None
 
 
 class OverviewCommitSchema(BaseModel):

@@ -18,6 +18,7 @@ from src.features.docs.repository import DocsRepository
 from src.features.docs.schema import (
     ContentResponse,
     DocBlock,
+    DocTab,
     KnowledgeNode,
     PutContentRequest,
     VersionDetail,
@@ -29,6 +30,29 @@ from src.features.docs.schema import (
     WorkspaceUpdate,
 )
 from src.features.user.models import User
+
+
+def _parse_content(raw) -> tuple[list[DocBlock], list[DocTab], bool]:
+    if isinstance(raw, dict) and "tabs" in raw:
+        tabs = [DocTab(**t) for t in raw["tabs"]]
+        if not tabs:
+            tabs = [DocTab(id=str(uuid.uuid4()), label="Page 1", blocks=[])]
+        return tabs[0].blocks, tabs, bool(raw.get("tabs_enabled", False))
+    blocks = [DocBlock(**b) for b in (raw or [])]
+    return blocks, [DocTab(id=str(uuid.uuid4()), label="Page 1", blocks=blocks)], False
+
+
+def _serialize_content(payload: PutContentRequest):
+    if payload.tabs is not None:
+        tabs = payload.tabs or [DocTab(id=str(uuid.uuid4()), label="Page 1", blocks=[])]
+    elif payload.tabs_enabled:
+        tabs = [DocTab(id=str(uuid.uuid4()), label="Page 1", blocks=payload.blocks)]
+    else:
+        return [b.model_dump() for b in payload.blocks]
+    return {
+        "tabs_enabled": bool(payload.tabs_enabled),
+        "tabs": [t.model_dump() for t in tabs],
+    }
 
 
 class DocsService(BaseRepository):
@@ -220,10 +244,13 @@ class DocsService(BaseRepository):
         if content is None:
             raise HTTPException(status_code=404, detail="Content not found")
         node = await repo.get_node(node_id)
+        blocks, tabs, tabs_enabled = _parse_content(content.blocks)
         return ContentResponse(
             id=node_id,
             label=content.label,
-            blocks=[DocBlock(**b) for b in content.blocks],
+            blocks=blocks,
+            tabs=tabs,
+            tabs_enabled=tabs_enabled,
             version=node.version,
             updated_at=content.updated_at,
         )
@@ -240,7 +267,7 @@ class DocsService(BaseRepository):
         if node is None or node.workspace_id != ws_id:
             raise HTTPException(status_code=404, detail="Node not found")
 
-        blocks_data = [b.model_dump() for b in payload.blocks]
+        stored = _serialize_content(payload)
         label = payload.label if payload.label is not None else node.label
 
         if payload.base_version is None:
@@ -252,22 +279,27 @@ class DocsService(BaseRepository):
             new_version = node.version + 1
         else:
             cur = await repo.get_content(node_id)
+            cur_blocks, cur_tabs, _ = _parse_content(cur.blocks if cur else [])
             raise VersionConflict(
                 version=node.version,
-                blocks=cur.blocks if cur else [],
+                blocks=cur_blocks,
+                tabs=cur_tabs,
                 label=cur.label if cur else node.label,
             )
 
         node.version = new_version
         node.updated_by = user_id
-        await repo.upsert_content(node_id, label, blocks_data)
-        await repo.insert_version(node_id, new_version, label, blocks_data, user_id)
+        await repo.upsert_content(node_id, label, stored)
+        await repo.insert_version(node_id, new_version, label, stored, user_id)
         await self.db.commit()
         content = await repo.get_content(node_id)
+        blocks, tabs, tabs_enabled = _parse_content(stored)
         return ContentResponse(
             id=node_id,
             label=label,
-            blocks=payload.blocks,
+            blocks=blocks,
+            tabs=tabs,
+            tabs_enabled=tabs_enabled,
             version=new_version,
             updated_at=content.updated_at if content else node.updated_at,
         )
@@ -280,7 +312,11 @@ class DocsService(BaseRepository):
             VersionSummary(
                 version=v.version,
                 label=v.label,
-                block_count=len(v.blocks or []),
+                block_count=(
+                sum(len(t.get("blocks", [])) for t in v.blocks.get("tabs", []))
+                if isinstance(v.blocks, dict)
+                else len(v.blocks or [])
+            ),
                 edited_by=v.edited_by,
                 created_at=v.created_at,
             )
@@ -295,7 +331,8 @@ class DocsService(BaseRepository):
         v = await repo.get_version(node_id, version)
         if v is None:
             raise HTTPException(status_code=404, detail="Version not found")
-        return VersionDetail(label=v.label, blocks=[DocBlock(**b) for b in v.blocks])
+        blocks, tabs, tabs_enabled = _parse_content(v.blocks)
+        return VersionDetail(label=v.label, blocks=blocks, tabs=tabs, tabs_enabled=tabs_enabled)
 
     async def restore_version(
         self, ws_id: uuid.UUID, node_id: uuid.UUID, version: int, user_id: uuid.UUID

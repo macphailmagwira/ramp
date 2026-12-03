@@ -33,6 +33,7 @@ from src.features.github.schema import (
     GitHubFileSchema,
     GitHubRepoListSchema,
     OverviewResponseSchema,
+    PullRequestReviewRetrieveSchema,
     ScanStatusResponseSchema,
 )
 from src.features.github.services.app_service import GitHubAppService
@@ -297,6 +298,56 @@ async def github_app_status(
         "github_user_id": None,
         "connected_at": installation.created_at.isoformat() if installation else None,
     }
+
+
+@github_router.get(
+    "/reviews",
+    response_model=List[PullRequestReviewRetrieveSchema],
+    operation_id="listPullRequestReviews",
+    summary="List pull request reviews for the account",
+)
+async def list_pull_request_reviews(
+    repo_id: Optional[uuid.UUID] = Query(None),
+    current_user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    query = (
+        select(PullRequestReview, ConnectedRepository.full_name)
+        .join(ConnectedRepository, PullRequestReview.connected_repo_id == ConnectedRepository.id)
+        .where(ConnectedRepository.account_id == current_user.account_id)
+    )
+    if repo_id:
+        repo = (
+            await db.execute(
+                select(ConnectedRepository.id).where(
+                    ConnectedRepository.id == repo_id,
+                    ConnectedRepository.account_id == current_user.account_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not repo:
+            raise HTTPException(status_code=404, detail="Repository not found.")
+        query = query.where(PullRequestReview.connected_repo_id == repo_id)
+
+    rows = (
+        await db.execute(query.order_by(PullRequestReview.created_at.desc()).limit(100))
+    ).all()
+    return [
+        PullRequestReviewRetrieveSchema(
+            id=review.id,
+            connected_repo_id=review.connected_repo_id,
+            repo_full_name=repo_full_name,
+            pr_number=review.pr_number,
+            head_sha=review.head_sha,
+            title=review.title,
+            author=review.author,
+            status=review.status,
+            findings_count=len(review.findings or []),
+            created_at=review.created_at,
+            updated_at=review.updated_at,
+        )
+        for review, repo_full_name in rows
+    ]
 
 
 @github_router.get(

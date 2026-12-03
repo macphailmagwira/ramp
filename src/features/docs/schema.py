@@ -23,6 +23,23 @@ MAX_BLOCKS = 5000
 MAX_TEXT_LEN = 100_000
 MAX_LABEL_LEN = 300
 MAX_WORKSPACE_LABEL = 120
+MAX_TABS = 20
+MAX_TAB_LABEL_LEN = 120
+
+
+class DocTab(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    label: str = Field(default="", max_length=MAX_TAB_LABEL_LEN)
+    blocks: list["DocBlock"] = Field(default_factory=list)
+
+    @field_validator("blocks")
+    @classmethod
+    def _block_count(cls, v):
+        if len(v) > MAX_BLOCKS:
+            raise ValueError(f"too many blocks (max {MAX_BLOCKS})")
+        return v
 
 
 class DocBlock(BaseModel):
@@ -48,9 +65,14 @@ class DocBlock(BaseModel):
         return v
 
 
+DocTab.model_rebuild()
+
+
 class PutContentRequest(BaseModel):
     label: str | None = Field(None, max_length=MAX_LABEL_LEN)
-    blocks: list[DocBlock]
+    blocks: list[DocBlock] = Field(default_factory=list)
+    tabs: list[DocTab] | None = None
+    tabs_enabled: bool = False
     base_version: int | None = None
 
     @field_validator("blocks")
@@ -58,6 +80,13 @@ class PutContentRequest(BaseModel):
     def _block_count(cls, v):
         if len(v) > MAX_BLOCKS:
             raise ValueError(f"too many blocks (max {MAX_BLOCKS})")
+        return v
+
+    @field_validator("tabs")
+    @classmethod
+    def _tab_count(cls, v):
+        if v is not None and len(v) > MAX_TABS:
+            raise ValueError(f"too many tabs (max {MAX_TABS})")
         return v
 
 
@@ -147,6 +176,8 @@ class ContentResponse(BaseModel):
     id: uuid.UUID
     label: str
     blocks: list[DocBlock]
+    tabs: list[DocTab] = Field(default_factory=list)
+    tabs_enabled: bool = False
     version: int
     updated_at: datetime
 
@@ -162,3 +193,5 @@ class VersionSummary(BaseModel):
 class VersionDetail(BaseModel):
     label: str
     blocks: list[DocBlock]
+    tabs: list[DocTab] = Field(default_factory=list)
+    tabs_enabled: bool = False

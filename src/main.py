@@ -2,20 +2,21 @@ import logging
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
-from src.config.constants import API_MAIN_LOGGER_NAME_PREFIX
-from src.config.logging_config import configure_logging
-from src.middleware.cors import setup_cors
-from src.middleware.rate_limit import setup_rate_limiting
-from src.middleware.request_logging import RequestLoggingMiddleware
-from src.middleware.user_context import UserContextMiddleware
 from starlette import status
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from src.config.constants import API_MAIN_LOGGER_NAME_PREFIX
+from src.config.logging_config import configure_logging
+from src.features.docs.exceptions import VersionConflict
+from src.middleware.cors import setup_cors
+from src.middleware.rate_limit import setup_rate_limiting
+from src.middleware.request_logging import RequestLoggingMiddleware
+from src.middleware.user_context import UserContextMiddleware
+
 from .api.v1_router import router
 from .common.error_handlers import generic_exception_handler
 from .config import settings
-from src.features.docs.exceptions import VersionConflict
 
 # ------------------------------
 # Configure logging
@@ -52,7 +53,10 @@ app.add_exception_handler(Exception, generic_exception_handler)
 
 @app.exception_handler(VersionConflict)
 async def version_conflict_handler(request: Request, exc: VersionConflict):
-    return JSONResponse(status_code=409, content={"version": exc.version, "blocks": exc.blocks})
+    content = {"version": exc.version, "blocks": exc.blocks}
+    if exc.tabs is not None:
+        content["tabs"] = [t.model_dump() for t in exc.tabs]
+    return JSONResponse(status_code=409, content=content)
 
 
 @app.exception_handler(RequestValidationError)

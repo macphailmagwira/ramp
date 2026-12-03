@@ -265,20 +265,20 @@ class DocsRepository(BaseRepository):
     async def content_exists(self, node_id: uuid.UUID) -> bool:
         return await self.get_content(node_id) is not None
 
-    async def upsert_content(self, node_id: uuid.UUID, label: str, blocks: list) -> None:
+    async def upsert_content(self, node_id: uuid.UUID, label: str, content) -> None:
         existing = await self.get_content(node_id)
         if existing:
             existing.label = label
-            existing.blocks = blocks
+            existing.blocks = content
         else:
-            self.db.add(NodeContent(node_id=node_id, label=label, blocks=blocks))
+            self.db.add(NodeContent(node_id=node_id, label=label, blocks=content))
         await self.db.flush()
 
     async def insert_version(
-        self, node_id: uuid.UUID, version: int, label: str, blocks: list, edited_by: uuid.UUID
+        self, node_id: uuid.UUID, version: int, label: str, content, edited_by: uuid.UUID
     ) -> None:
         self.db.add(
-            DocVersion(node_id=node_id, version=version, label=label, blocks=blocks, edited_by=edited_by)
+            DocVersion(node_id=node_id, version=version, label=label, blocks=content, edited_by=edited_by)
         )
         await self.db.flush()
 

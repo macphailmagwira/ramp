@@ -4,8 +4,9 @@ class VersionConflict(Exception):
     Returned to the client as 409 with body {"version": ..., "blocks": ...}.
     """
 
-    def __init__(self, version: int, blocks, label: str):
+    def __init__(self, version: int, blocks, label: str, tabs=None):
         self.version = version
         self.blocks = blocks
         self.label = label
+        self.tabs = tabs
         super().__init__("version conflict")
