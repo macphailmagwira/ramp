@@ -32,6 +32,7 @@ class DocTab(BaseModel):
 
     id: str
     label: str = Field(default="", max_length=MAX_TAB_LABEL_LEN)
+    file_type: str | None = None
     blocks: list["DocBlock"] = Field(default_factory=list)
 
     @field_validator("blocks")
