@@ -26,14 +26,8 @@ class FeatureService:
         workspace = await self.docs.get_workspace(workspace_id)
         if workspace is None:
             raise HTTPException(status_code=404, detail="Workspace not found")
-        folders = await self.features.default_folders(workspace_id)
-        if not folders:
-            raise HTTPException(
-                status_code=400, detail="Workspace has no default folders"
-            )
-
-        feature = await self.features.create_with_nodes(
-            payload.name, payload.description, workspace_id, user_id, folders
+        feature = await self.features.create_with_tabs(
+            payload.name, payload.description, workspace_id, user_id
         )
         await self.db.commit()
         await self.db.refresh(feature)
