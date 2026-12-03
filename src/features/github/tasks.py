@@ -10,6 +10,7 @@ from src.features.github.services.scanner_service import RepoScannerService
 
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.scanner.tasks")
 review_logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.review.tasks")
+review_logger.setLevel(logging.INFO)
 
 
 @app.task(
@@ -96,6 +97,9 @@ def review_pr_task(self, review_id: str):
                 return
             review.status = "running"
             await db.commit()
+            review.status = "ready"
+            await db.commit()
+            review_logger.info("PR review ready | review=%s", review_id)
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
