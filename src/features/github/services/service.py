@@ -274,51 +274,50 @@ class GitHubRepositoryService:
         access_token = await self.get_access_token(user_id, account_id)
 
         existing = await self.repo_repo.get_by_account_and_repo(account_id, request.full_name)
+        is_new = False
         if existing:
             if existing.is_active:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Repository '{request.full_name}' is already connected.",
-                )
-            existing.is_active = True
-            await self.repo_repo.db.commit()
-            await self.repo_repo.db.refresh(existing)
-            repo = existing
+                repo = existing
+            else:
+                existing.is_active = True
+                repo = existing
+                is_new = True
         else:
             repo = await self.repo_repo.create(
                 data=request, user_id=user_id, account_id=account_id
             )
+            is_new = True
 
         from src.features.docs.repository import (
             DEFAULT_WORKSPACE_ICON,
             DEFAULT_WORKSPACE_LABEL,
             DocsRepository,
         )
-        from src.features.docs.schema import WorkspaceCreate
-        from src.features.docs.service import DocsService
+        from src.features.feature.repository import FeatureRepository
 
         docs_repo = DocsRepository(self.repo_repo.db)
         if await docs_repo.get_workspace_for_repo(repo.id) is None:
-            workspace = await DocsService(self.repo_repo.db).create_workspace(
+            workspace = await docs_repo.create_workspace(
                 owner_id=user_id,
                 account_id=account_id,
-                payload=WorkspaceCreate(
-                    label=DEFAULT_WORKSPACE_LABEL,
-                    icon=DEFAULT_WORKSPACE_ICON,
-                    repo=request.full_name,
-                ),
+                label=DEFAULT_WORKSPACE_LABEL,
+                icon=DEFAULT_WORKSPACE_ICON,
+                repo=request.full_name,
                 connected_repository_id=repo.id,
             )
-            await docs_repo.create_default_folders(workspace.id)
-            await self.repo_repo.db.commit()
+            await FeatureRepository(self.repo_repo.db).create_example_feature(
+                workspace.id, user_id
+            )
+        await self.repo_repo.db.commit()
 
-        scan_repository_task.delay( # type: ignore[attr-defined]
-            connected_repo_id=str(repo.id),
-            user_id=str(user_id),
-            clone_url=repo.clone_url,
-            access_token=access_token,
-            default_branch=repo.default_branch,
-        )
+        if is_new:
+            scan_repository_task.delay( # type: ignore[attr-defined]
+                connected_repo_id=str(repo.id),
+                user_id=str(user_id),
+                clone_url=repo.clone_url,
+                access_token=access_token,
+                default_branch=repo.default_branch,
+            )
 
         return repo
     
