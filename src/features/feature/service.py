@@ -7,7 +7,7 @@ from src.features.docs.models import Node
 from src.features.docs.repository import DocsRepository
 from src.features.docs.schema import KnowledgeNode
 from src.features.feature.repository import FeatureRepository
-from src.features.feature.schema import FeatureCreate, FeatureResponse
+from src.features.feature.schema import FeatureCreate, FeatureResponse, FeatureUpdate
 
 
 class FeatureService:
@@ -43,6 +43,27 @@ class FeatureService:
         feature = await self.features.get(feature_id)
         if feature is None:
             raise HTTPException(status_code=404, detail="Feature not found")
+        return FeatureResponse.model_validate(feature)
+
+    async def rename(
+        self,
+        feature_id: uuid.UUID,
+        payload: FeatureUpdate,
+        account_id: uuid.UUID | None,
+    ) -> FeatureResponse:
+        feature = await self.features.get(feature_id)
+        if feature is None:
+            raise HTTPException(status_code=404, detail="Feature not found")
+        workspace = (
+            await self.docs.get_workspace(feature.workspace_id)
+            if feature.workspace_id
+            else None
+        )
+        if workspace is None or workspace.account_id != account_id:
+            raise HTTPException(status_code=404, detail="Feature not found")
+        feature.name = payload.name
+        await self.db.commit()
+        await self.db.refresh(feature)
         return FeatureResponse.model_validate(feature)
 
     async def get_files(self, feature_id: uuid.UUID) -> list[KnowledgeNode]:
