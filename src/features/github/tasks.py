@@ -2,10 +2,18 @@ import asyncio
 import logging
 import uuid
 
+from sqlalchemy import select
+
 from src.config.constants import API_MAIN_LOGGER_NAME_PREFIX
 from src.core.celery_app import app
 from src.db.session import create_worker_session_factory
-from src.features.github.models import PullRequestReview
+from src.features.github.models import (
+    ConnectedRepository,
+    GitHubAppInstallation,
+    PullRequest,
+    PullRequestReviewCommit,
+)
+from src.features.github.services.review_data_service import GitHubReviewDataService
 from src.features.github.services.scanner_service import RepoScannerService
 
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.scanner.tasks")
@@ -91,13 +99,43 @@ def review_pr_task(self, review_id: str):
 
     async def _process():
         async with create_worker_session_factory()() as db:
-            review = await db.get(PullRequestReview, uuid.UUID(review_id))
+            review = await db.get(PullRequestReviewCommit, uuid.UUID(review_id))
             if review is None:
                 review_logger.warning("PR review row not found | review=%s", review_id)
                 return
             review.status = "running"
             await db.commit()
-            review.status = "ready"
+            try:
+                pull_request = await db.get(PullRequest, review.pr_id)
+                if pull_request is None:
+                    raise RuntimeError("Pull request not found for review")
+                repo = await db.get(ConnectedRepository, pull_request.connected_repo_id)
+                if repo is None:
+                    raise RuntimeError("Connected repository not found for review")
+                installation = (
+                    await db.execute(
+                        select(GitHubAppInstallation).where(
+                            GitHubAppInstallation.account_id == repo.account_id
+                        )
+                    )
+                ).scalars().first()
+                if installation is None:
+                    raise RuntimeError("GitHub App installation not found for review")
+                snapshot = await GitHubReviewDataService().fetch_snapshot(
+                    owner=repo.owner,
+                    repo=repo.name,
+                    pr_number=review.pr_number,
+                    installation_id=installation.installation_id,
+                )
+                review.pr_meta = snapshot["pr_meta"]
+                review.files = snapshot["files"]
+                review.comments = snapshot["comments"]
+                review.commits = snapshot["commits"]
+                review.status = "ready"
+            except Exception:
+                review.status = "failed"
+                await db.commit()
+                raise
             await db.commit()
             review_logger.info("PR review ready | review=%s", review_id)
 
@@ -105,5 +143,14 @@ def review_pr_task(self, review_id: str):
     asyncio.set_event_loop(loop)
     try:
         loop.run_until_complete(_process())
+    except Exception as exc:
+        review_logger.exception(
+            "PR review failed | review=%s attempt=%d/%d error=%s",
+            review_id,
+            self.request.retries + 1,
+            self.max_retries + 1,
+            str(exc),
+        )
+        raise self.retry(exc=exc)
     finally:
         loop.close()
