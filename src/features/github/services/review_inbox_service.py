@@ -86,6 +86,8 @@ class ReviewInboxService:
         entry: dict,
         *,
         mark_unread: bool = False,
+        action: str | None = None,
+        preview: str | None = None,
     ) -> None:
         now = datetime.now(timezone.utc)
         source_ref = self._source_ref(pull_request)
@@ -96,6 +98,10 @@ class ReviewInboxService:
         ).scalars().all()
         if not items:
             payload = self._payload(pull_request, repo, now, [entry])
+            if action:
+                payload.action = action
+            if preview:
+                payload.preview = preview
             await self._insert(db, repo.account_id, payload)
             return
 
@@ -105,6 +111,10 @@ class ReviewInboxService:
             item.cleared = False
             if mark_unread:
                 item.unread = True
+            if action:
+                item.action = action
+            if preview:
+                item.preview = preview
 
     async def append_commit(
         self,
@@ -122,6 +132,8 @@ class ReviewInboxService:
                 f"New commit {review.head_sha[:7]} pushed — review queued",
                 datetime.now(timezone.utc),
             ),
+            action="pushed a new commit",
+            preview=f"Commit {review.head_sha[:7]} is being reviewed. Open the review to follow its progress.",
         )
 
     async def append_ready(
@@ -141,4 +153,9 @@ class ReviewInboxService:
                 datetime.now(timezone.utc),
             ),
             mark_unread=True,
+            action="has a ready review",
+            preview=(
+                f"Ramp finished reviewing commit {review.head_sha[:7]}. "
+                "Open the review to see the diff, checks, and comments."
+            ),
         )
