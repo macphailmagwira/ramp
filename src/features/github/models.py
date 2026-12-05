@@ -95,6 +95,7 @@ class PullRequest(BaseDbModelMixin, Base):
     repo: Mapped["ConnectedRepository"] = relationship("ConnectedRepository")
     reviews: Mapped[list["PullRequestReviewCommit"]] = relationship(
         "PullRequestReviewCommit",
+        foreign_keys="[PullRequestReviewCommit.pr_id]",
         back_populates="pull_request",
         cascade="all, delete-orphan",
     )
@@ -122,7 +123,9 @@ class PullRequestReviewCommit(BaseDbModelMixin, Base):
     commits: Mapped[list] = mapped_column(JSONB, default=list)
 
     pull_request: Mapped["PullRequest"] = relationship(
-        "PullRequest", back_populates="reviews"
+        "PullRequest",
+        foreign_keys=[pr_id],
+        back_populates="reviews",
     )
 
     __table_args__ = (
