@@ -45,6 +45,7 @@ from src.features.github.services.architecture_service import ArchitectureServic
 from src.features.github.services.flow_service import FlowService
 from src.features.github.services.overview_service import OverviewService
 from src.features.github.services.review_data_service import GitHubReviewDataService
+from src.features.github.services.review_inbox_service import ReviewInboxService
 from src.features.github.services.service import (
     GitHubOAuthService,
     GitHubRepositoryAccessService,
@@ -205,6 +206,7 @@ async def github_webhook(
         pr_state = pull_request.pr_state
 
     parent_changed = False
+    is_new_pr = pull_request is None
     if pull_request is None:
         if action == "closed":
             return {"ok": True}
@@ -217,6 +219,7 @@ async def github_webhook(
         )
         db.add(pull_request)
         await db.flush()
+        await ReviewInboxService().create_for_new_pr(db, pull_request, repo)
     elif (
         pull_request.pr_state != pr_state
         or pull_request.title != pr.get("title")
@@ -254,6 +257,8 @@ async def github_webhook(
         db.add(review)
         await db.flush()
         pull_request.latest_review_id = review.id
+        if not is_new_pr:
+            await ReviewInboxService().append_commit(db, pull_request, repo, review)
         try:
             await db.commit()
         except IntegrityError:
