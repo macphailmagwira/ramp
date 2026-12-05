@@ -1,8 +1,10 @@
 import asyncio
 import logging
 import uuid
+from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from src.config.constants import API_MAIN_LOGGER_NAME_PREFIX
 from src.core.celery_app import app
@@ -15,6 +17,9 @@ from src.features.github.models import (
 )
 from src.features.github.services.review_data_service import GitHubReviewDataService
 from src.features.github.services.scanner_service import RepoScannerService
+from src.features.inbox.models import InboxItem
+from src.features.inbox.schema import InboxItemCreate
+from src.features.user.models import User
 
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.scanner.tasks")
 review_logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.review.tasks")
@@ -124,13 +129,53 @@ def review_pr_task(self, review_id: str):
                 snapshot = await GitHubReviewDataService().fetch_snapshot(
                     owner=repo.owner,
                     repo=repo.name,
-                    pr_number=review.pr_number,
+                    pr_number=pull_request.pr_number,
                     installation_id=installation.installation_id,
                 )
                 review.pr_meta = snapshot["pr_meta"]
                 review.files = snapshot["files"]
                 review.comments = snapshot["comments"]
                 review.commits = snapshot["commits"]
+
+                now = datetime.now(timezone.utc)
+                payload = InboxItemCreate(
+                    category="review",
+                    title=pull_request.title or f"Pull request #{pull_request.pr_number}",
+                    context=[repo.full_name, f"#{pull_request.pr_number}"],
+                    actor=pull_request.author or "GitHub",
+                    action="review is ready",
+                    timestamp=now,
+                    preview=(
+                        f"Ramp finished reviewing commit {review.head_sha[:7]}. "
+                        "Open the review to see the diff, checks, and comments."
+                    ),
+                    activity=[],
+                    action_label="Review PR",
+                    url=f"https://github.com/{repo.full_name}/pull/{pull_request.pr_number}",
+                    source_ref=f"pr-review:{review.id}",
+                )
+                user_ids = (
+                    await db.execute(
+                        select(User.id).where(User.account_id == repo.account_id)
+                    )
+                ).scalars().all()
+                for user_id in user_ids:
+                    values = payload.model_dump()
+                    values["user_id"] = user_id
+                    await db.execute(
+                        pg_insert(InboxItem)
+                        .values(**values)
+                        .on_conflict_do_update(
+                            index_elements=["user_id", "source_ref"],
+                            set_={
+                                "timestamp": now,
+                                "unread": True,
+                                "cleared": False,
+                                "updated_at": func.now(),
+                            },
+                        )
+                    )
+
                 review.status = "ready"
             except Exception:
                 review.status = "failed"
