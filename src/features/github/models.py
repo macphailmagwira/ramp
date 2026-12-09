@@ -121,6 +121,7 @@ class PullRequestReviewCommit(BaseDbModelMixin, Base):
     files: Mapped[list] = mapped_column(JSONB, default=list)
     comments: Mapped[list] = mapped_column(JSONB, default=list)
     commits: Mapped[list] = mapped_column(JSONB, default=list)
+    summaries: Mapped[dict] = mapped_column(JSONB, default=dict)
 
     pull_request: Mapped["PullRequest"] = relationship(
         "PullRequest",

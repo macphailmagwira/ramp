@@ -16,6 +16,7 @@ from src.features.github.models import (
 from src.features.github.services.review_data_service import GitHubReviewDataService
 from src.features.github.services.review_inbox_service import ReviewInboxService
 from src.features.github.services.scanner_service import RepoScannerService
+from src.features.github.services.summary_service import generate_summaries
 
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.scanner.tasks")
 review_logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.review.tasks")
@@ -132,6 +133,16 @@ def review_pr_task(self, review_id: str):
                 review.files = snapshot["files"]
                 review.comments = snapshot["comments"]
                 review.commits = snapshot["commits"]
+
+                if (review.summaries or {}).get("status") != "ready":
+                    review.summaries = {"status": "pending"}
+                    await db.commit()
+                    review.summaries = await generate_summaries(
+                        snapshot,
+                        repo_id=str(repo.id),
+                        clone_url=repo.clone_url,
+                        head_sha=review.head_sha,
+                    )
 
                 await ReviewInboxService().append_ready(db, pull_request, repo, review)
 
