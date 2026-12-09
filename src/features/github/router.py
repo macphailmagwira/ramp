@@ -449,6 +449,7 @@ async def get_pull_request_review(
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    logger.info("PR review detail requested | review=%s user=%s", review_id, current_user.id)
     result = await db.execute(
         select(PullRequestReviewCommit, PullRequest, ConnectedRepository)
         .join(PullRequest, PullRequestReviewCommit.pr_id == PullRequest.id)
@@ -460,8 +461,21 @@ async def get_pull_request_review(
     )
     row = result.one_or_none()
     if row is None:
+        logger.warning("PR review detail not found | review=%s user=%s", review_id, current_user.id)
         raise HTTPException(status_code=404, detail="Review not found.")
     review, pull_request, repo = row
+    logger.info(
+        "PR review detail loaded | review=%s repo=%s/%s pr_number=%d status=%s files=%d comments=%d commits=%d summaries=%s",
+        review_id,
+        repo.owner,
+        repo.name,
+        pull_request.pr_number,
+        review.status,
+        len(review.files or []),
+        len(review.comments or []),
+        len(review.commits or []),
+        (review.summaries or {}).get("status") or "none",
+    )
 
     installation = (
         await db.execute(
@@ -482,7 +496,15 @@ async def get_pull_request_review(
             )
         except Exception:
             logger.warning("Failed to fetch checks for review=%s", review_id, exc_info=True)
+        else:
+            logger.info("PR review checks | review=%s count=%d", review_id, len(checks))
 
+    logger.info(
+        "PR review detail responding | review=%s summaries=%s checks=%d",
+        review_id,
+        (review.summaries or {}).get("status") or "none",
+        len(checks),
+    )
     return PullRequestReviewDetailSchema(
         id=review.id,
         pr_id=pull_request.id,
