@@ -9,7 +9,7 @@ from src.db.session import get_db_session
 from src.features.docs.enums import WorkspaceRole
 from src.features.docs.permissions import require_workspace_role
 from src.features.docs.schema import KnowledgeNode
-from src.features.feature.schema import FeatureCreate, FeatureResponse
+from src.features.feature.schema import FeatureCreate, FeatureResponse, FeatureUpdate
 from src.features.feature.service import FeatureService
 from src.middleware.user_context import EnrichedUserContext, get_current_user
 
@@ -55,6 +55,16 @@ async def create_feature(
     return await FeatureService(db).create(
         workspace_id, payload, user.id, user.account_id
     )
+
+
+@features_router.patch("/features/{feature_id}", response_model=FeatureResponse)
+async def rename_feature(
+    feature_id: UUID,
+    payload: FeatureUpdate,
+    user: EnrichedUserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
+) -> FeatureResponse:
+    return await FeatureService(db).rename(feature_id, payload, user.account_id)
 
 
 @features_router.get("/features", response_model=list[FeatureResponse])
