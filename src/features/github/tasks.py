@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 import uuid
 
 from sqlalchemy import select
@@ -97,17 +98,34 @@ def scan_repository_task(
     acks_late=True,
 )
 def review_pr_task(self, review_id: str):
-    review_logger.info("Starting PR review | review=%s", review_id)
+    attempt = self.request.retries + 1
+    started = time.monotonic()
+    review_logger.info(
+        "PR review task started | review=%s attempt=%d max_attempts=%d",
+        review_id,
+        attempt,
+        self.max_retries + 1,
+    )
 
     async def _process():
+        stage = "load-review"
         async with create_worker_session_factory()() as db:
             review = await db.get(PullRequestReviewCommit, uuid.UUID(review_id))
             if review is None:
                 review_logger.warning("PR review row not found | review=%s", review_id)
                 return
+            review_logger.info(
+                "PR review loaded | review=%s pr_id=%s head_sha=%s status=%s sequence=%d",
+                review_id,
+                review.pr_id,
+                review.head_sha,
+                review.status,
+                review.commit_sequence or 0,
+            )
             review.status = "running"
             await db.commit()
             try:
+                stage = "load-context"
                 pull_request = await db.get(PullRequest, review.pr_id)
                 if pull_request is None:
                     raise RuntimeError("Pull request not found for review")
@@ -123,36 +141,107 @@ def review_pr_task(self, review_id: str):
                 ).scalars().first()
                 if installation is None:
                     raise RuntimeError("GitHub App installation not found for review")
+                review_logger.info(
+                    "PR review context loaded | review=%s repo=%s/%s pr_number=%d installation=%s",
+                    review_id,
+                    repo.owner,
+                    repo.name,
+                    pull_request.pr_number,
+                    installation.installation_id,
+                )
+
+                stage = "fetch-snapshot"
+                snapshot_started = time.monotonic()
                 snapshot = await GitHubReviewDataService().fetch_snapshot(
                     owner=repo.owner,
                     repo=repo.name,
                     pr_number=pull_request.pr_number,
                     installation_id=installation.installation_id,
                 )
+                review_logger.info(
+                    "PR snapshot fetched | review=%s files=%d comments=%d commits=%d elapsed_ms=%.1f",
+                    review_id,
+                    len(snapshot.get("files") or []),
+                    len(snapshot.get("comments") or []),
+                    len(snapshot.get("commits") or []),
+                    (time.monotonic() - snapshot_started) * 1000,
+                )
+
+                stage = "store-snapshot"
                 review.pr_meta = snapshot["pr_meta"]
                 review.files = snapshot["files"]
                 review.comments = snapshot["comments"]
                 review.commits = snapshot["commits"]
 
-                if (review.summaries or {}).get("status") != "ready":
+                stage = "generate-summaries"
+                existing = review.summaries or {}
+                if existing.get("status") == "ready":
+                    review_logger.info(
+                        "PR summaries reused | review=%s generated_at=%s",
+                        review_id,
+                        existing.get("generated_at"),
+                    )
+                else:
+                    review_logger.info(
+                        "PR summaries generating | review=%s previous_status=%s",
+                        review_id,
+                        existing.get("status") or "none",
+                    )
                     review.summaries = {"status": "pending"}
                     await db.commit()
-                    review.summaries = await generate_summaries(
+                    summary_started = time.monotonic()
+                    result = await generate_summaries(
                         snapshot,
                         repo_id=str(repo.id),
                         clone_url=repo.clone_url,
                         head_sha=review.head_sha,
                     )
+                    review.summaries = result
+                    elapsed_ms = (time.monotonic() - summary_started) * 1000
+                    if result.get("status") == "ready":
+                        review_logger.info(
+                            "PR summaries ready | review=%s layers=%d commits=%d elapsed_ms=%.1f",
+                            review_id,
+                            len(result.get("layers") or []),
+                            len(result.get("commits") or []),
+                            elapsed_ms,
+                        )
+                    else:
+                        review_logger.error(
+                            "PR summaries failed | review=%s error=%s elapsed_ms=%.1f",
+                            review_id,
+                            result.get("error"),
+                            elapsed_ms,
+                        )
+                        raise RuntimeError(
+                            f"Summaries failed for review {review_id}: {result.get('error')}"
+                        )
 
+                stage = "append-inbox"
                 await ReviewInboxService().append_ready(db, pull_request, repo, review)
 
                 review.status = "ready"
-            except Exception:
+            except Exception as exc:
                 review.status = "failed"
+                review.summaries = {"status": "failed", "error": f"pipeline stage '{stage}': {exc}"}
                 await db.commit()
+                review_logger.exception(
+                    "PR review failed | review=%s stage=%s attempt=%d elapsed_ms=%.1f error=%s",
+                    review_id,
+                    stage,
+                    attempt,
+                    (time.monotonic() - started) * 1000,
+                    exc,
+                )
                 raise
             await db.commit()
-            review_logger.info("PR review ready | review=%s", review_id)
+            review_logger.info(
+                "PR review ready | review=%s status=%s summaries=%s elapsed_ms=%.1f",
+                review_id,
+                review.status,
+                (review.summaries or {}).get("status"),
+                (time.monotonic() - started) * 1000,
+            )
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)

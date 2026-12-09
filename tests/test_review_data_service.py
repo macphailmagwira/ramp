@@ -77,6 +77,18 @@ def _snapshot_handler(request: httpx.Request) -> httpx.Response:
         "/repos/acme/app/pulls/7/reviews": [REVIEW, REVIEW_NO_BODY],
         "/repos/acme/app/pulls/7/commits": [COMMIT],
         "/repos/acme/app/commits/abc/check-runs": [CHECK],
+        "/repos/acme/app/commits/abc": {
+            "sha": "abc",
+            "files": [
+                {
+                    "filename": "src/main.py",
+                    "status": "modified",
+                    "additions": 3,
+                    "deletions": 1,
+                    "patch": "@@ -1 +1 @@\n-old\n+new",
+                }
+            ],
+        },
     }
     if path in routes:
         return httpx.Response(200, json=routes[path])
@@ -111,6 +123,8 @@ async def test_fetch_snapshot_maps_github_payloads(monkeypatch):
     }
     assert len(snapshot["comments"]) == 3
     assert snapshot["commits"][0]["sha"] == "abc"
+    assert snapshot["commit_diffs"][0]["sha"] == "abc"
+    assert snapshot["commit_diffs"][0]["patches"][0]["patch"] == FILE["patch"]
 
 
 @pytest.mark.asyncio
@@ -139,6 +153,20 @@ async def test_get_all_follows_pagination(monkeypatch):
         items = await service._get_all(client, "https://api.github.com/test")
 
     assert len(items) == 101
+
+
+@pytest.mark.asyncio
+async def test_fetch_checks_accepts_github_object_response(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"total_count": 1, "check_runs": [CHECK]})
+
+    _patch_client(monkeypatch, handler)
+    service = GitHubReviewDataService(app_service=FakeAppService())
+
+    checks = await service.fetch_checks("acme", "app", "abc", "1")
+
+    assert len(checks) == 1
+    assert checks[0]["name"] == "tests"
 
 
 @pytest.mark.asyncio
