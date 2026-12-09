@@ -6,6 +6,7 @@ changed file paths so the LLM can never invent structure.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -35,6 +36,7 @@ class FileSummarySchema(BaseModel):
 
 class CommitSummarySchema(BaseModel):
     sha: str
+    title: str = ""
     summary: str = Field(min_length=1)
     files: list[str] = Field(default_factory=list)
 
@@ -67,6 +69,22 @@ def _build_prompt(snapshot: dict, correction: str = "") -> str:
         f"- {c.get('sha')}: {(c.get('message') or '').splitlines()[0] if c.get('message') else ''}"
         for c in commits
     )
+    titles = {
+        c.get("sha"): (c.get("message") or "").splitlines()[0]
+        for c in commits
+        if c.get("sha")
+    }
+    commit_diff_lines = []
+    for diff in snapshot.get("commit_diffs") or []:
+        sha = diff.get("sha")
+        if not sha:
+            continue
+        commit_diff_lines.append(f"- {sha}: {titles.get(sha, '')}")
+        for patch in diff.get("patches") or []:
+            commit_diff_lines.append(
+                f"  - {patch.get('path')}\n{_patch_excerpt(patch.get('patch'))}"
+            )
+    commit_diff_text = "\n".join(commit_diff_lines)
     paths = [f.get("path") for f in files]
     shas = [c.get("sha") for c in commits]
     layer_ids = ", ".join(lid for lid, _, _ in LAYERS)
@@ -80,12 +98,15 @@ Changed files and patches:
 Commits:
 {commit_lines or '(none)'}
 
+Per-commit diffs (the exact code changes in each commit):
+{commit_diff_text or '(none)'}
+
 Return ONLY this JSON shape:
 {{
   "pr": "one detailed paragraph summarizing the whole PR",
   "commits": [
-    {{"sha": "<exact sha from the list>", "summary": "what this commit did and why",
-      "files": ["<exact changed file path>", ...]}}
+    {{"sha": "<exact sha from the list>", "title": "<exact first line of that commit message>",
+      "summary": "detailed summary of the code changes in this commit's diff, not a restatement of the message", "files": ["<exact changed file path>", ...]}}
   ],
   "layer_summaries": {{"<layer id>": "what changed in this layer and why"}},
   "file_summaries": {{
@@ -103,6 +124,7 @@ Rules:
 - Use ONLY these file paths: {paths}
 - Use ONLY these commit shas: {shas}
 - Cover EVERY file path and EVERY commit sha listed above.
+- Each commit summary MUST describe the actual code changes shown in "Per-commit diffs" for that sha, never just rephrase the commit title.
 - Use ONLY these layer ids: {layer_ids}
 - Keep "checks" as an empty list.
 {correction}"""
@@ -189,9 +211,20 @@ async def generate_summaries(
     known_paths = {f.get("path") for f in files if f.get("path")}
     known_shas = {c.get("sha") for c in (snapshot.get("commits") or []) if c.get("sha")}
     if not known_paths:
+        logger.error("PR summary skipped | repo=%s head_sha=%s reason=no-files", repo_id, head_sha)
         return {"status": "failed", "error": "no changed files to summarize"}
 
+    started = time.monotonic()
     prompt = _build_prompt(snapshot)
+    logger.info(
+        "PR summary starting | repo=%s head_sha=%s files=%d commits=%d prompt_chars=%d max_attempts=%d",
+        repo_id,
+        head_sha,
+        len(known_paths),
+        len(known_shas),
+        len(prompt),
+        MAX_RETRIES,
+    )
     last_error = "unknown error"
     for attempt in range(MAX_RETRIES):
         try:
@@ -199,18 +232,37 @@ async def generate_summaries(
                 repo_id,
                 prompt,
                 clone_url=clone_url,
-                ref=head_sha,
                 keep_repo=True,
             )
         except Exception as exc:
             last_error = f"Kilo call failed: {exc}"
-            logger.warning("PR summary call failed | attempt=%d error=%s", attempt + 1, exc)
+            logger.warning(
+                "PR summary call failed | repo=%s head_sha=%s attempt=%d error=%s",
+                repo_id,
+                head_sha,
+                attempt + 1,
+                exc,
+            )
             continue
+        logger.info(
+            "PR summary response received | repo=%s head_sha=%s attempt=%d response_chars=%d",
+            repo_id,
+            head_sha,
+            attempt + 1,
+            len(raw or ""),
+        )
         try:
             reply = _validate_reply(parse_json(raw), known_paths, known_shas)
         except (ValueError, TypeError, ValidationError) as exc:
             last_error = str(exc)
-            logger.warning("Invalid PR summary JSON | attempt=%d error=%s", attempt + 1, exc)
+            logger.warning(
+                "PR summary JSON invalid | repo=%s head_sha=%s attempt=%d error=%s response_preview=%r",
+                repo_id,
+                head_sha,
+                attempt + 1,
+                exc,
+                (raw or "")[:200],
+            )
             prompt = _build_prompt(
                 snapshot,
                 correction=(
@@ -221,14 +273,32 @@ async def generate_summaries(
             continue
 
         layer_of, _ = _classify_files(sorted(known_paths), [])
+        layers = _build_layers(reply, layer_of)
+        logger.info(
+            "PR summary validated | repo=%s head_sha=%s attempt=%d layers=%d commits=%d elapsed_ms=%.1f",
+            repo_id,
+            head_sha,
+            attempt + 1,
+            len(layers),
+            len(reply.commits),
+            (time.monotonic() - started) * 1000,
+        )
         return {
             "status": "ready",
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "pr": reply.pr,
             "commits": [item.model_dump() for item in reply.commits],
-            "layers": _build_layers(reply, layer_of),
+            "layers": layers,
         }
 
+    logger.error(
+        "PR summary failed | repo=%s head_sha=%s attempts=%d elapsed_ms=%.1f error=%s",
+        repo_id,
+        head_sha,
+        MAX_RETRIES,
+        (time.monotonic() - started) * 1000,
+        last_error,
+    )
     return {
         "status": "failed",
         "error": last_error,

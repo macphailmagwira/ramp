@@ -22,12 +22,26 @@ SNAPSHOT = {
         },
     ],
     "commits": [{"sha": "abc1234", "message": "fix expiry"}],
+    "commit_diffs": [
+        {
+            "sha": "abc1234",
+            "patches": [
+                {
+                    "path": "src/auth/jwt.py",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 1,
+                    "patch": "@@ -1 +1 @@\n-EXPIRY=7d\n+EXPIRY=1d",
+                }
+            ],
+        }
+    ],
 }
 
 VALID = {
     "pr": "Fixes token expiry.",
     "commits": [
-        {"sha": "abc1234", "summary": "Changes expiry.", "files": ["src/auth/jwt.py"]}
+        {"sha": "abc1234", "title": "fix expiry", "summary": "Changes expiry.", "files": ["src/auth/jwt.py"]}
     ],
     "layer_summaries": {"auth": "Auth expiry updated.", "api": "No API change."},
     "file_summaries": {
@@ -51,7 +65,10 @@ VALID = {
 
 @pytest.mark.asyncio
 async def test_generate_summaries_builds_validated_tree(monkeypatch):
+    calls = []
+
     async def fake_ask_repo(repo_id, question, **kwargs):
+        calls.append(kwargs)
         return json.dumps(VALID)
 
     monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
@@ -61,8 +78,11 @@ async def test_generate_summaries_builds_validated_tree(monkeypatch):
     )
 
     assert result["status"] == "ready"
+    assert "ref" not in calls[0]
+    assert calls[0]["keep_repo"] is True
     assert result["pr"] == VALID["pr"]
     assert result["commits"][0]["sha"] == "abc1234"
+    assert result["commits"][0]["title"] == "fix expiry"
     layers = {layer["id"]: layer for layer in result["layers"]}
     assert "auth" in layers
     assert "api" in layers
@@ -75,6 +95,25 @@ async def test_generate_summaries_builds_validated_tree(monkeypatch):
         return found
 
     assert paths_in(layers["auth"]["children"]) == ["src/auth/jwt.py"]
+
+
+@pytest.mark.asyncio
+async def test_summary_prompt_contains_commit_diffs(monkeypatch):
+    prompts = []
+
+    async def fake_ask_repo(repo_id, question, **kwargs):
+        prompts.append(question)
+        return json.dumps(VALID)
+
+    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+
+    await generate_summaries(
+        SNAPSHOT, repo_id="repo", clone_url=None, head_sha="abc1234"
+    )
+
+    assert "Per-commit diffs" in prompts[0]
+    assert "EXPIRY=1d" in prompts[0]
+    assert "not a restatement of the message" in prompts[0]
 
 
 @pytest.mark.asyncio
