@@ -43,6 +43,16 @@ history:
 heads:
 	$(ALEMBIC) heads
 
+.PHONY: test
+test:
+	$(PYTEST)
+
+
+.PHONY: test-parallel
+test-parallel:
+	$(PYTEST) -n auto
+
+
 .PHONY: test-cov
 test-cov:
 	$(PYTEST) --cov=src --cov-report=html

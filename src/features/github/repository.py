@@ -4,16 +4,17 @@ from typing import List, Optional, Sequence
 from sqlalchemy import delete, insert, select
 
 from src.common.base_repository import BaseRepository
-from src.features.github.models import ConnectedRepository, GitHubOAuthToken
+from src.features.github.models import (
+    ConnectedRepository,
+    FileDependency,
+    FunctionCall,
+    GitHubOAuthToken,
+    RepositoryFile,
+    RepositoryFunction,
+)
 from src.features.github.schema import (
-    ConnectRepositoryRequestSchema,
     GitHubOAuthTokenCreateSchema,
 )
-from src.features.github.models import RepositoryFile
-from src.features.github.models import FileDependency
-from src.common.base_repository import BaseRepository
-from src.features.github.models import FunctionCall, RepositoryFunction
-
 
 
 class GitHubOAuthTokenRepository(BaseRepository):
@@ -68,8 +69,7 @@ class ConnectedRepositoryRepository(BaseRepository):
             description=data.description,
         )
         self.db.add(repo)
-        await self.db.commit()
-        await self.db.refresh(repo)
+        await self.db.flush()
         return repo
 
     async def get_by_id(self, **kwargs) -> ConnectedRepository | None:
