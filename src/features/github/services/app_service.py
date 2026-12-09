@@ -53,6 +53,19 @@ class GitHubAppService:
             raise HTTPException(status_code=502, detail="Failed to get GitHub App installation token.")
         return response.json()["token"]
 
+    async def uninstall(self, installation_id: str) -> None:
+        async with httpx.AsyncClient() as client:
+            response = await client.delete(
+                f"{GITHUB_API_BASE}/app/installations/{installation_id}",
+                headers={
+                    "Authorization": f"Bearer {self._create_jwt()}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+            )
+        if response.status_code not in (204, 404):
+            raise HTTPException(status_code=502, detail="Failed to uninstall GitHub App.")
+
     @staticmethod
     def _headers(token: str) -> dict:
         return {
