@@ -148,6 +148,7 @@ class PullRequestReviewDetailSchema(BaseModel):
     files: List[Any] = Field(default_factory=list)
     comments: List[Any] = Field(default_factory=list)
     commits: List[Any] = Field(default_factory=list)
+    summaries: dict[str, Any] = Field(default_factory=dict)
     checks: List[Any] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
