@@ -11,6 +11,7 @@ from src.features.github.tasks import (
 def test_mapping_failures_are_not_retryable():
     assert _is_non_retryable_summary_failure({"error_type": "unmapped_path"})
     assert _is_non_retryable_summary_failure({"error_type": "unsupported_framework"})
+    assert _is_non_retryable_summary_failure({"error_type": "summary_timeout"})
     assert not _is_non_retryable_summary_failure({"error_type": "kilo_call_failed"})
 
 
