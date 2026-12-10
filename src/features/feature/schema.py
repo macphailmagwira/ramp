@@ -9,6 +9,10 @@ class FeatureCreate(BaseModel):
     description: str = Field(..., min_length=1, max_length=100_000)
 
 
+class FeatureUpdate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=300)
+
+
 class FeatureResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
