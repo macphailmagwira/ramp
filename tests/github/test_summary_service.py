@@ -167,7 +167,7 @@ async def test_generate_summaries_fails_loudly_for_missing_layer_summary(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_summary_prompt_contains_commit_diffs(monkeypatch):
+async def test_summary_prompt_requires_repo_context(monkeypatch):
     prompts = []
 
     async def fake_ask_repo(repo_id, question, **kwargs):
@@ -184,9 +184,12 @@ async def test_summary_prompt_contains_commit_diffs(monkeypatch):
         framework="fastapi",
     )
 
-    assert "Per-commit diffs" in prompts[0]
-    assert "EXPIRY=1d" in prompts[0]
-    assert "not a restatement of the message" in prompts[0]
+    prompt = prompts[0]
+    assert "repository is checked out in your working directory" in prompt
+    assert "open the changed file" in prompt
+    assert "src/auth/jwt.py" in prompt
+    assert "abc1234" in prompt
+    assert "Per-commit diffs" not in prompt
 
 
 @pytest.mark.asyncio
@@ -212,6 +215,31 @@ async def test_generate_summaries_retries_with_validation_error(monkeypatch):
     assert result["status"] == "ready"
     assert len(prompts) == 2
     assert "invalid" in prompts[1].lower()
+
+
+@pytest.mark.asyncio
+async def test_generate_summaries_repairs_markdown_response(monkeypatch):
+    prompts = []
+
+    async def fake_ask_repo(repo_id, question, **kwargs):
+        prompts.append(question)
+        if len(prompts) == 1:
+            return "## Summary\n\nThis PR changes auth expiry."
+        return json.dumps(VALID)
+
+    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+
+    result = await generate_summaries(
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
+    )
+
+    assert result["status"] == "ready"
+    assert len(prompts) == 2
+    assert "Convert the response below into valid JSON" in prompts[1]
 
 
 @pytest.mark.asyncio
