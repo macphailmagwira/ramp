@@ -2,7 +2,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.features.github.tasks import _record_mapping_errors
+from src.features.github.tasks import (
+    _is_non_retryable_summary_failure,
+    _record_mapping_errors,
+)
+
+
+def test_mapping_failures_are_not_retryable():
+    assert _is_non_retryable_summary_failure({"error_type": "unmapped_path"})
+    assert _is_non_retryable_summary_failure({"error_type": "unsupported_framework"})
+    assert not _is_non_retryable_summary_failure({"error_type": "kilo_call_failed"})
 
 
 class FakeResult:
