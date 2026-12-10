@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from src.common.kilo_client import ask_repo
@@ -27,7 +28,6 @@ from src.features.framework import (
 
 logger = logging.getLogger("api-main.github.summaries")
 
-MAX_PATCH_LINES = 20
 MAX_RETRIES = 3
 
 SYSTEM_PROMPT = """You are a senior software engineer summarizing a GitHub pull request.
@@ -60,15 +60,6 @@ class SummaryReplySchema(BaseModel):
     file_summaries: dict[str, FileSummarySchema] = Field(default_factory=dict)
 
 
-def _patch_excerpt(patch: str | None) -> str:
-    if not patch:
-        return "(no patch available)"
-    lines = patch.split("\n")
-    if len(lines) > MAX_PATCH_LINES:
-        return "\n".join(lines[:MAX_PATCH_LINES]) + f"\n... ({len(lines) - MAX_PATCH_LINES} more lines)"
-    return patch
-
-
 def _build_prompt(
     snapshot: dict,
     layers: dict[str, list[str]],
@@ -78,8 +69,7 @@ def _build_prompt(
     files = snapshot.get("files") or []
     commits = snapshot.get("commits") or []
     file_lines = "\n".join(
-        f"- {f.get('path')} (+{f.get('additions', 0)}/-{f.get('deletions', 0)})\n"
-        f"{_patch_excerpt(f.get('patch'))}"
+        f"- {f.get('path')} (+{f.get('additions', 0)}/-{f.get('deletions', 0)})"
         for f in files
     )
     titles = {
@@ -114,9 +104,9 @@ PR head SHA: {head_sha}
 
 The repository is checked out in your working directory. Use it as the source of truth.
 Before writing each summary, open the changed file and the code around it (imports,
-callers, tests, config). Do not rely on the patch excerpt alone.
+callers, tests, config). Read the actual repository files; do not guess.
 
-Changed files (paths, stats and a short patch excerpt):
+Changed files (paths and stats):
 {file_lines or '(none)'}
 
 Commits (sha, title and files changed in that commit):
@@ -325,14 +315,23 @@ async def generate_summaries(
                 keep_repo=True,
             )
         except Exception as exc:
-            last_error = f"Kilo call failed: {exc}"
+            detail = f"{type(exc).__name__}: {exc!r}"
+            last_error = f"Kilo call failed: {detail}"
             logger.warning(
                 "PR summary call failed | repo=%s head_sha=%s attempt=%d error=%s",
                 repo_id,
                 head_sha,
                 attempt + 1,
-                exc,
+                detail,
             )
+            if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                last_error_type = "summary_timeout"
+                logger.error(
+                    "PR summary call timed out; not retrying | repo=%s head_sha=%s",
+                    repo_id,
+                    head_sha,
+                )
+                break
             continue
         logger.info(
             "PR summary response received | repo=%s head_sha=%s attempt=%d response_chars=%d",
@@ -377,13 +376,14 @@ async def generate_summaries(
                     len(repaired or ""),
                 )
             except Exception as repair_exc:
-                last_error = f"{exc}; JSON repair failed: {repair_exc}"
+                detail = f"{type(repair_exc).__name__}: {repair_exc!r}"
+                last_error = f"{exc}; JSON repair failed: {detail}"
                 logger.warning(
                     "PR summary JSON repair failed | repo=%s head_sha=%s attempt=%d error=%s",
                     repo_id,
                     head_sha,
                     attempt + 1,
-                    repair_exc,
+                    detail,
                 )
                 prompt = _build_prompt(
                     snapshot,

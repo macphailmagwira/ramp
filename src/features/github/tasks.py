@@ -27,7 +27,7 @@ review_logger.setLevel(logging.INFO)
 _MAPPING_ERROR_TYPES = {"unsupported_framework", "unmapped_path", "missing_layer_summary"}
 
 # Deterministic failures: retrying the whole PR pipeline cannot fix them.
-_NON_RETRYABLE_SUMMARY_ERRORS = _MAPPING_ERROR_TYPES | {"no_files"}
+_NON_RETRYABLE_SUMMARY_ERRORS = _MAPPING_ERROR_TYPES | {"no_files", "summary_timeout"}
 
 
 class NonRetryableReviewError(RuntimeError):
