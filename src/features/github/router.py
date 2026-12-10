@@ -9,9 +9,10 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from jose import JWTError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from starlette import status
 
 from src.auth.jwt import create_access_token, decode_access_token
@@ -20,7 +21,8 @@ from src.db.session import get_db
 from src.features.github.models import (
     ConnectedRepository,
     GitHubAppInstallation,
-    PullRequestReview,
+    PullRequest,
+    PullRequestReviewCommit,
 )
 from src.features.github.schema import (
     ArchitectureGraphSchema,
@@ -33,13 +35,17 @@ from src.features.github.schema import (
     GitHubFileSchema,
     GitHubRepoListSchema,
     OverviewResponseSchema,
-    PullRequestReviewRetrieveSchema,
+    PullRequestCommitSchema,
+    PullRequestRetrieveSchema,
+    PullRequestReviewDetailSchema,
     ScanStatusResponseSchema,
 )
 from src.features.github.services.app_service import GitHubAppService
 from src.features.github.services.architecture_service import ArchitectureService
 from src.features.github.services.flow_service import FlowService
 from src.features.github.services.overview_service import OverviewService
+from src.features.github.services.review_data_service import GitHubReviewDataService
+from src.features.github.services.review_inbox_service import ReviewInboxService
 from src.features.github.services.service import (
     GitHubOAuthService,
     GitHubRepositoryAccessService,
@@ -162,7 +168,12 @@ async def github_webhook(
         return {"ok": True}
 
     payload = json.loads(body)
-    if payload.get("action") not in {"opened", "synchronize", "reopened", "ready_for_review"}:
+    action = payload.get("action")
+    if action == "closed":
+        pr_state = "merged" if (payload.get("pull_request") or {}).get("merged") else "closed"
+    elif action in {"opened", "synchronize", "reopened", "ready_for_review"}:
+        pr_state = "ready_for_review" if action == "ready_for_review" else "open"
+    else:
         return {"ok": True}
 
     repo = (
@@ -177,26 +188,77 @@ async def github_webhook(
         return {"ok": True}
 
     pr = payload["pull_request"]
+    if pr.get("draft"):
+        return {"ok": True}
+
     head_sha = pr["head"]["sha"]
+    author = (pr.get("user") or {}).get("login")
+    pull_request = (
+        await db.execute(
+            select(PullRequest).where(
+                PullRequest.connected_repo_id == repo.id,
+                PullRequest.pr_number == payload["number"],
+            )
+        )
+    ).scalar_one_or_none()
+
+    if action == "synchronize" and pull_request is not None:
+        pr_state = pull_request.pr_state
+
+    parent_changed = False
+    is_new_pr = pull_request is None
+    if pull_request is None:
+        if action == "closed":
+            return {"ok": True}
+        pull_request = PullRequest(
+            connected_repo_id=repo.id,
+            pr_number=payload["number"],
+            title=pr.get("title"),
+            author=author,
+            pr_state=pr_state,
+        )
+        db.add(pull_request)
+        await db.flush()
+        await ReviewInboxService().create_for_new_pr(db, pull_request, repo)
+    elif (
+        pull_request.pr_state != pr_state
+        or pull_request.title != pr.get("title")
+        or pull_request.author != author
+    ):
+        pull_request.pr_state = pr_state
+        pull_request.title = pr.get("title") or pull_request.title
+        pull_request.author = author or pull_request.author
+        parent_changed = True
+
     review = (
         await db.execute(
-            select(PullRequestReview).where(
-                PullRequestReview.connected_repo_id == repo.id,
-                PullRequestReview.pr_number == payload["number"],
-                PullRequestReview.head_sha == head_sha,
+            select(PullRequestReviewCommit).where(
+                PullRequestReviewCommit.pr_id == pull_request.id,
+                PullRequestReviewCommit.head_sha == head_sha,
             )
         )
     ).scalar_one_or_none()
     if review is None:
-        review = PullRequestReview(
-            connected_repo_id=repo.id,
-            pr_number=payload["number"],
+        if action == "closed":
+            if parent_changed:
+                await db.commit()
+            return {"ok": True}
+        count = await db.scalar(
+            select(func.count()).select_from(PullRequestReviewCommit).where(
+                PullRequestReviewCommit.pr_id == pull_request.id
+            )
+        )
+        review = PullRequestReviewCommit(
+            pr_id=pull_request.id,
             head_sha=head_sha,
             delivery_id=x_github_delivery or None,
-            title=pr.get("title"),
-            author=(pr.get("user") or {}).get("login"),
+            commit_sequence=(count or 0) + 1,
         )
         db.add(review)
+        await db.flush()
+        pull_request.latest_review_id = review.id
+        if not is_new_pr:
+            await ReviewInboxService().append_commit(db, pull_request, repo, review)
         try:
             await db.commit()
         except IntegrityError:
@@ -204,6 +266,9 @@ async def github_webhook(
             return {"ok": True}
         await db.refresh(review)
         review_pr_task.delay(str(review.id))
+    elif parent_changed or review.delivery_id != (x_github_delivery or None):
+        review.delivery_id = x_github_delivery or None
+        await db.commit()
 
     return {"ok": True}
 
@@ -302,7 +367,7 @@ async def github_app_status(
 
 @github_router.get(
     "/reviews",
-    response_model=List[PullRequestReviewRetrieveSchema],
+    response_model=List[PullRequestRetrieveSchema],
     operation_id="listPullRequestReviews",
     summary="List pull request reviews for the account",
 )
@@ -312,8 +377,9 @@ async def list_pull_request_reviews(
     db: AsyncSession = Depends(get_db),
 ):
     query = (
-        select(PullRequestReview, ConnectedRepository.full_name)
-        .join(ConnectedRepository, PullRequestReview.connected_repo_id == ConnectedRepository.id)
+        select(PullRequest)
+        .join(ConnectedRepository, PullRequest.connected_repo_id == ConnectedRepository.id)
+        .options(selectinload(PullRequest.reviews), selectinload(PullRequest.repo))
         .where(ConnectedRepository.account_id == current_user.account_id)
     )
     if repo_id:
@@ -327,27 +393,141 @@ async def list_pull_request_reviews(
         ).scalar_one_or_none()
         if not repo:
             raise HTTPException(status_code=404, detail="Repository not found.")
-        query = query.where(PullRequestReview.connected_repo_id == repo_id)
+        query = query.where(PullRequest.connected_repo_id == repo_id)
 
-    rows = (
-        await db.execute(query.order_by(PullRequestReview.created_at.desc()).limit(100))
-    ).all()
-    return [
-        PullRequestReviewRetrieveSchema(
-            id=review.id,
-            connected_repo_id=review.connected_repo_id,
-            repo_full_name=repo_full_name,
-            pr_number=review.pr_number,
-            head_sha=review.head_sha,
-            title=review.title,
-            author=review.author,
-            status=review.status,
-            findings_count=len(review.findings or []),
-            created_at=review.created_at,
-            updated_at=review.updated_at,
+    pull_requests = (
+        await db.execute(query.order_by(PullRequest.updated_at.desc()).limit(100))
+    ).unique().scalars().all()
+
+    result = []
+    for pull_request in pull_requests:
+        commits = sorted(
+            pull_request.reviews, key=lambda item: item.commit_sequence, reverse=True
         )
-        for review, repo_full_name in rows
-    ]
+        if not commits:
+            continue
+        latest = commits[0]
+        result.append(
+            PullRequestRetrieveSchema(
+                id=latest.id,
+                pr_id=pull_request.id,
+                connected_repo_id=pull_request.connected_repo_id,
+                repo_full_name=pull_request.repo.full_name,
+                pr_number=pull_request.pr_number,
+                head_sha=latest.head_sha,
+                title=pull_request.title,
+                author=pull_request.author,
+                status=latest.status,
+                pr_state=pull_request.pr_state,
+                findings_count=len(latest.findings or []),
+                commit_count=len(commits),
+                commits=[
+                    PullRequestCommitSchema(
+                        id=item.id,
+                        head_sha=item.head_sha,
+                        commit_sequence=item.commit_sequence,
+                        status=item.status,
+                        created_at=item.created_at,
+                    )
+                    for item in commits
+                ],
+                created_at=latest.created_at,
+                updated_at=latest.updated_at,
+            )
+        )
+    return result
+
+
+@github_router.get(
+    "/reviews/{review_id}",
+    response_model=PullRequestReviewDetailSchema,
+    operation_id="getPullRequestReview",
+    summary="Get a pull request review with diff, comments, and CI checks",
+)
+async def get_pull_request_review(
+    review_id: uuid.UUID,
+    current_user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    logger.info("PR review detail requested | review=%s user=%s", review_id, current_user.id)
+    result = await db.execute(
+        select(PullRequestReviewCommit, PullRequest, ConnectedRepository)
+        .join(PullRequest, PullRequestReviewCommit.pr_id == PullRequest.id)
+        .join(ConnectedRepository, PullRequest.connected_repo_id == ConnectedRepository.id)
+        .where(
+            PullRequestReviewCommit.id == review_id,
+            ConnectedRepository.account_id == current_user.account_id,
+        )
+    )
+    row = result.one_or_none()
+    if row is None:
+        logger.warning("PR review detail not found | review=%s user=%s", review_id, current_user.id)
+        raise HTTPException(status_code=404, detail="Review not found.")
+    review, pull_request, repo = row
+    logger.info(
+        "PR review detail loaded | review=%s repo=%s/%s pr_number=%d status=%s files=%d comments=%d commits=%d summaries=%s",
+        review_id,
+        repo.owner,
+        repo.name,
+        pull_request.pr_number,
+        review.status,
+        len(review.files or []),
+        len(review.comments or []),
+        len(review.commits or []),
+        (review.summaries or {}).get("status") or "none",
+    )
+
+    installation = (
+        await db.execute(
+            select(GitHubAppInstallation).where(
+                GitHubAppInstallation.account_id == current_user.account_id
+            )
+        )
+    ).scalars().first()
+
+    checks = []
+    if installation:
+        try:
+            checks = await GitHubReviewDataService().fetch_checks(
+                owner=repo.owner,
+                repo=repo.name,
+                head_sha=review.head_sha,
+                installation_id=installation.installation_id,
+            )
+        except Exception:
+            logger.warning("Failed to fetch checks for review=%s", review_id, exc_info=True)
+        else:
+            logger.info("PR review checks | review=%s count=%d", review_id, len(checks))
+
+    logger.info(
+        "PR review detail responding | review=%s summaries=%s checks=%d",
+        review_id,
+        (review.summaries or {}).get("status") or "none",
+        len(checks),
+    )
+    return PullRequestReviewDetailSchema(
+        id=review.id,
+        pr_id=pull_request.id,
+        connected_repo_id=pull_request.connected_repo_id,
+        repo_full_name=repo.full_name,
+        pr_number=pull_request.pr_number,
+        head_sha=review.head_sha,
+        commit_sequence=review.commit_sequence,
+        status=review.status,
+        pr_state=pull_request.pr_state,
+        title=pull_request.title,
+        author=pull_request.author,
+        summary=review.summary,
+        findings=review.findings or [],
+        pr_meta=review.pr_meta or {},
+        files=review.files or [],
+        comments=review.comments or [],
+        commits=review.commits or [],
+        summaries=review.summaries or {},
+        checks=checks,
+        created_at=review.created_at,
+        updated_at=review.updated_at,
+    )
 
 
 @github_router.get(
