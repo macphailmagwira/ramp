@@ -97,7 +97,7 @@ class BaseConfig(BaseSettings):
     KILO_AGENT: str = "ask"
     KILO_SERVER_USERNAME: str = "kilo"
     KILO_SERVER_PASSWORD: Optional[str] = None
-    KILO_TIMEOUT_SECONDS: int = 300
+    KILO_TIMEOUT_SECONDS: int = 900
     KILO_MAX_REPO_SIZE_MB: int = 200
 
     # -----------------------------
