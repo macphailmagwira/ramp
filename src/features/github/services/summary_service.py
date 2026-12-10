@@ -27,11 +27,14 @@ from src.features.framework import (
 
 logger = logging.getLogger("api-main.github.summaries")
 
-MAX_PATCH_LINES = 60
+MAX_PATCH_LINES = 20
 MAX_RETRIES = 3
 
 SYSTEM_PROMPT = """You are a senior software engineer summarizing a GitHub pull request.
-Use only the patches, file paths and commit messages supplied. Never invent files or commits.
+The repository is checked out in your working directory: use it as the source of truth.
+Inspect the changed files and the code around them (imports, callers, tests, config) before summarizing.
+Use the supplied diffs only as a guide; read the actual repository files for context.
+Never invent files or commits.
 Return ONLY valid JSON with the exact keys requested, no markdown and no commentary."""
 
 
@@ -69,6 +72,7 @@ def _patch_excerpt(patch: str | None) -> str:
 def _build_prompt(
     snapshot: dict,
     layers: dict[str, list[str]],
+    head_sha: str,
     correction: str = "",
 ) -> str:
     files = snapshot.get("files") or []
@@ -78,26 +82,22 @@ def _build_prompt(
         f"{_patch_excerpt(f.get('patch'))}"
         for f in files
     )
-    commit_lines = "\n".join(
-        f"- {c.get('sha')}: {(c.get('message') or '').splitlines()[0] if c.get('message') else ''}"
-        for c in commits
-    )
     titles = {
         c.get("sha"): (c.get("message") or "").splitlines()[0]
         for c in commits
         if c.get("sha")
     }
-    commit_diff_lines = []
+    commit_files: dict[str, list[str]] = {}
     for diff in snapshot.get("commit_diffs") or []:
         sha = diff.get("sha")
         if not sha:
             continue
-        commit_diff_lines.append(f"- {sha}: {titles.get(sha, '')}")
-        for patch in diff.get("patches") or []:
-            commit_diff_lines.append(
-                f"  - {patch.get('path')}\n{_patch_excerpt(patch.get('patch'))}"
-            )
-    commit_diff_text = "\n".join(commit_diff_lines)
+        commit_files[sha] = [p.get("path") for p in (diff.get("patches") or []) if p.get("path")]
+    commit_lines = "\n".join(
+        f"- {c.get('sha')}: {titles.get(c.get('sha'), '')}"
+        f" | files: {', '.join(commit_files.get(c.get('sha'), [])) or '(none)'}"
+        for c in commits
+    )
     paths = [f.get("path") for f in files]
     shas = [c.get("sha") for c in commits]
     required_layers = ordered_layer_ids(set(layers))
@@ -105,18 +105,22 @@ def _build_prompt(
         f"- {lid} ({layer_label(lid)}): {len(layers[lid])} file(s) - {', '.join(layers[lid])}"
         for lid in required_layers
     )
-    return f"""Summarize this pull request.
+    return f"""{SYSTEM_PROMPT}
+
+Summarize this pull request.
 
 PR description: {(snapshot.get('pr_meta') or {}).get('body') or '(none)'}
+PR head SHA: {head_sha}
 
-Changed files and patches:
+The repository is checked out in your working directory. Use it as the source of truth.
+Before writing each summary, open the changed file and the code around it (imports,
+callers, tests, config). Do not rely on the patch excerpt alone.
+
+Changed files (paths, stats and a short patch excerpt):
 {file_lines or '(none)'}
 
-Commits:
+Commits (sha, title and files changed in that commit):
 {commit_lines or '(none)'}
-
-Per-commit diffs (the exact code changes in each commit):
-{commit_diff_text or '(none)'}
 
 Layers touched (use these exact ids):
 {layer_lines or '(none)'}
@@ -126,7 +130,7 @@ Return ONLY this JSON shape:
   "pr": "one detailed paragraph summarizing the whole PR",
   "commits": [
     {{"sha": "<exact sha from the list>", "title": "<exact first line of that commit message>",
-      "summary": "detailed summary of the code changes in this commit's diff, not a restatement of the message", "files": ["<exact changed file path>", ...]}}
+      "summary": "detailed summary of the code changes in this commit's files, based on the repo", "files": ["<exact changed file path>", ...]}}
   ],
   "layer_summaries": {{"<layer id from Layers touched>": "what changed in this layer and why"}},
   "file_summaries": {{
@@ -144,11 +148,40 @@ Rules:
 - Use ONLY these file paths: {paths}
 - Use ONLY these commit shas: {shas}
 - Cover EVERY file path and EVERY commit sha listed above.
-- Each commit summary MUST describe the actual code changes shown in "Per-commit diffs" for that sha, never just rephrase the commit title.
+- Each commit summary MUST describe the code changes in that commit's files, never just rephrase the commit title.
 - Cover EVERY layer id listed under "Layers touched" with a non-empty summary.
 - Use ONLY these layer ids: {required_layers}
 - Keep "checks" as an empty list.
+- Output valid JSON only. Start with "{{" and end with "}}". No markdown, no headings, no prose.
 {correction}"""
+
+
+def _repair_prompt(
+    raw: str,
+    paths: list[str],
+    shas: list[str],
+    required_layers: list[str],
+) -> str:
+    return f"""{SYSTEM_PROMPT}
+
+Convert the response below into valid JSON matching this exact shape.
+
+{{
+  "pr": "string",
+  "commits": [{{"sha": "string", "title": "string", "summary": "string", "files": ["string"]}}],
+  "layer_summaries": {{"<layer id>": "string"}},
+  "file_summaries": {{"<file path>": {{"overview": "string", "changes": ["string"], "why": "string", "impact": "string", "checks": []}}}}
+}}
+
+Rules:
+- Use ONLY these file paths: {paths}
+- Use ONLY these commit shas: {shas}
+- Use ONLY these layer ids: {required_layers}
+- Cover every file, commit and layer.
+- Return JSON only. Start with "{{" and end with "}}". No markdown, no headings, no explanation.
+
+Previous response:
+{raw}"""
 
 
 def _validate_reply(
@@ -268,7 +301,7 @@ async def generate_summaries(
 
     required_layers = set(layer_of)
     started = time.monotonic()
-    prompt = _build_prompt(snapshot, layer_of)
+    prompt = _build_prompt(snapshot, layer_of, head_sha)
     logger.info(
         "PR summary starting | repo=%s head_sha=%s framework=%s files=%d layers=%s commits=%d prompt_chars=%d max_attempts=%d",
         repo_id,
@@ -308,10 +341,62 @@ async def generate_summaries(
             attempt + 1,
             len(raw or ""),
         )
+
         try:
-            reply = _validate_reply(
-                parse_json(raw), known_paths, known_shas, required_layers
+            parsed = parse_json(raw)
+        except ValueError as exc:
+            last_error = str(exc)
+            last_error_type = "summary_generation_failed"
+            logger.warning(
+                "PR summary JSON invalid, repairing | repo=%s head_sha=%s attempt=%d error=%s response_preview=%r",
+                repo_id,
+                head_sha,
+                attempt + 1,
+                exc,
+                (raw or "")[:200],
             )
+            repair_prompt = _repair_prompt(
+                raw or "",
+                sorted(known_paths),
+                sorted(known_shas),
+                ordered_layer_ids(required_layers),
+            )
+            try:
+                repaired = await ask_repo(
+                    repo_id,
+                    repair_prompt,
+                    clone_url=None,
+                    keep_repo=True,
+                )
+                parsed = parse_json(repaired)
+                logger.info(
+                    "PR summary JSON repaired | repo=%s head_sha=%s attempt=%d response_chars=%d",
+                    repo_id,
+                    head_sha,
+                    attempt + 1,
+                    len(repaired or ""),
+                )
+            except Exception as repair_exc:
+                last_error = f"{exc}; JSON repair failed: {repair_exc}"
+                logger.warning(
+                    "PR summary JSON repair failed | repo=%s head_sha=%s attempt=%d error=%s",
+                    repo_id,
+                    head_sha,
+                    attempt + 1,
+                    repair_exc,
+                )
+                prompt = _build_prompt(
+                    snapshot,
+                    layer_of,
+                    head_sha,
+                    correction=(
+                        f"Return ONLY valid JSON, no markdown or prose. Previous error: {last_error}"
+                    ),
+                )
+                continue
+
+        try:
+            reply = _validate_reply(parsed, known_paths, known_shas, required_layers)
         except MissingLayerSummaryError as exc:
             last_error = str(exc)
             last_error_type = exc.error_type
@@ -326,6 +411,7 @@ async def generate_summaries(
             prompt = _build_prompt(
                 snapshot,
                 layer_of,
+                head_sha,
                 correction=(
                     f"Your previous response was invalid: {last_error}\n"
                     "Return ONLY corrected, complete, valid JSON."
@@ -336,16 +422,16 @@ async def generate_summaries(
             last_error = str(exc)
             last_error_type = "summary_generation_failed"
             logger.warning(
-                "PR summary JSON invalid | repo=%s head_sha=%s attempt=%d error=%s response_preview=%r",
+                "PR summary JSON invalid | repo=%s head_sha=%s attempt=%d error=%s",
                 repo_id,
                 head_sha,
                 attempt + 1,
                 exc,
-                (raw or "")[:200],
             )
             prompt = _build_prompt(
                 snapshot,
                 layer_of,
+                head_sha,
                 correction=(
                     f"Your previous response was invalid: {last_error}\n"
                     "Return ONLY corrected, complete, valid JSON."
