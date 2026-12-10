@@ -1,5 +1,6 @@
 import json
 
+import httpx
 import pytest
 
 from src.features.github.services import summary_service
@@ -240,6 +241,31 @@ async def test_generate_summaries_repairs_markdown_response(monkeypatch):
     assert result["status"] == "ready"
     assert len(prompts) == 2
     assert "Convert the response below into valid JSON" in prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_generate_summaries_does_not_retry_timeouts(monkeypatch):
+    calls = 0
+
+    async def fake_ask_repo(repo_id, question, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+
+    result = await generate_summaries(
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
+    )
+
+    assert calls == 1
+    assert result["status"] == "failed"
+    assert result["error_type"] == "summary_timeout"
+    assert "ReadTimeout" in result["error"]
 
 
 @pytest.mark.asyncio
