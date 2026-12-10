@@ -26,6 +26,17 @@ review_logger.setLevel(logging.INFO)
 
 _MAPPING_ERROR_TYPES = {"unsupported_framework", "unmapped_path", "missing_layer_summary"}
 
+# Deterministic failures: retrying the whole PR pipeline cannot fix them.
+_NON_RETRYABLE_SUMMARY_ERRORS = _MAPPING_ERROR_TYPES | {"no_files"}
+
+
+class NonRetryableReviewError(RuntimeError):
+    """Failure that should not be retried by Celery."""
+
+
+def _is_non_retryable_summary_failure(result: dict) -> bool:
+    return result.get("error_type") in _NON_RETRYABLE_SUMMARY_ERRORS
+
 
 async def _record_mapping_errors(db, review, repo, result: dict) -> None:
     """Persist typed layer-mapping failures in the review's transaction.
@@ -271,8 +282,14 @@ def review_pr_task(self, review_id: str):
                             result.get("error"),
                             elapsed_ms,
                         )
-                        raise RuntimeError(
-                            f"Summaries failed for review {review_id}: {result.get('error')}"
+                        raise (
+                            NonRetryableReviewError(
+                                f"Summaries failed for review {review_id}: {result.get('error')}"
+                            )
+                            if _is_non_retryable_summary_failure(result)
+                            else RuntimeError(
+                                f"Summaries failed for review {review_id}: {result.get('error')}"
+                            )
                         )
 
                 stage = "append-inbox"
@@ -305,6 +322,15 @@ def review_pr_task(self, review_id: str):
     asyncio.set_event_loop(loop)
     try:
         loop.run_until_complete(_process())
+    except NonRetryableReviewError as exc:
+        review_logger.error(
+            "PR review failed permanently | review=%s attempt=%d/%d error=%s",
+            review_id,
+            self.request.retries + 1,
+            self.max_retries + 1,
+            str(exc),
+        )
+        raise
     except Exception as exc:
         review_logger.exception(
             "PR review failed | review=%s attempt=%d/%d error=%s",
