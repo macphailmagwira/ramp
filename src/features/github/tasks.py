@@ -13,6 +13,7 @@ from src.features.github.models import (
     GitHubAppInstallation,
     PullRequest,
     PullRequestReviewCommit,
+    ReviewMappingError,
 )
 from src.features.github.services.review_data_service import GitHubReviewDataService
 from src.features.github.services.review_inbox_service import ReviewInboxService
@@ -22,6 +23,60 @@ from src.features.github.services.summary_service import generate_summaries
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.scanner.tasks")
 review_logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.review.tasks")
 review_logger.setLevel(logging.INFO)
+
+_MAPPING_ERROR_TYPES = {"unsupported_framework", "unmapped_path", "missing_layer_summary"}
+
+
+async def _record_mapping_errors(db, review, repo, result: dict) -> None:
+    """Persist typed layer-mapping failures in the review's transaction.
+
+    One row per distinct path/type; repeat failures increment ``count`` so the
+    table becomes a durable list of framework-library gaps to fix.
+    """
+    error_type = result.get("error_type")
+    if error_type not in _MAPPING_ERROR_TYPES:
+        return
+    framework = result.get("framework") or repo.framework or ""
+    message = str(result.get("error") or "")
+    if error_type == "unmapped_path":
+        paths = result.get("paths") or [""]
+    elif error_type == "missing_layer_summary":
+        paths = [f"layer:{layer}" for layer in (result.get("missing_layers") or [""])]
+    else:
+        paths = [""]
+
+    for path in paths:
+        existing = (
+            await db.execute(
+                select(ReviewMappingError).where(
+                    ReviewMappingError.review_id == review.id,
+                    ReviewMappingError.error_type == error_type,
+                    ReviewMappingError.path == path,
+                )
+            )
+        ).scalars().first()
+        if existing is not None:
+            existing.count += 1
+            existing.message = message
+            continue
+        db.add(
+            ReviewMappingError(
+                review_id=review.id,
+                connected_repo_id=repo.id,
+                framework=framework,
+                path=path,
+                error_type=error_type,
+                message=message,
+                count=1,
+            )
+        )
+    review_logger.error(
+        "Layer mapping errors recorded | review=%s framework=%s type=%s count=%d",
+        review.id,
+        framework,
+        error_type,
+        len(paths),
+    )
 
 
 @app.task(
@@ -195,6 +250,7 @@ def review_pr_task(self, review_id: str):
                         repo_id=str(repo.id),
                         clone_url=repo.clone_url,
                         head_sha=review.head_sha,
+                        framework=repo.framework,
                     )
                     review.summaries = result
                     elapsed_ms = (time.monotonic() - summary_started) * 1000
@@ -207,9 +263,11 @@ def review_pr_task(self, review_id: str):
                             elapsed_ms,
                         )
                     else:
+                        await _record_mapping_errors(db, review, repo, result)
                         review_logger.error(
-                            "PR summaries failed | review=%s error=%s elapsed_ms=%.1f",
+                            "PR summaries failed | review=%s type=%s error=%s elapsed_ms=%.1f",
                             review_id,
+                            result.get("error_type"),
                             result.get("error"),
                             elapsed_ms,
                         )

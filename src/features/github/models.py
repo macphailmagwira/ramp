@@ -105,6 +105,61 @@ class PullRequest(BaseDbModelMixin, Base):
     )
 
 
+class ReviewMappingError(BaseDbModelMixin, Base):
+    """Durable record of a framework/layer mapping failure.
+
+    Written in the same transaction that marks the review failed. Repeated
+    failures for the same review/path/type increment ``count`` instead of
+    creating duplicate rows.
+    """
+
+    __tablename__ = "review_mapping_errors"
+
+    review_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pr_request_commits.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    connected_repo_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("connected_repository.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    framework: Mapped[str] = mapped_column(String(128), default="")
+    path: Mapped[str] = mapped_column(String(2048), default="")
+    error_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    count: Mapped[int] = mapped_column(Integer, default=1)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "review_id", "error_type", "path", name="uq_review_mapping_error"
+        ),
+    )
+
+
+class RepositoryScanError(BaseDbModelMixin, Base):
+    """Durable record of a repo-scan framework detection failure.
+
+    Scan detection has no fallback: when no framework profile matches, the
+    scan fails and this row captures the evidence needed to add a profile.
+    Repeat failures for the same repo/framework increment ``count``.
+    """
+
+    __tablename__ = "repository_scan_errors"
+
+    connected_repo_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("connected_repository.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    error_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    framework: Mapped[str] = mapped_column(String(128), default="")
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    detail: Mapped[dict] = mapped_column(JSONB, default=dict)
+    count: Mapped[int] = mapped_column(Integer, default=1)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "connected_repo_id", "error_type", "framework", name="uq_repository_scan_error"
+        ),
+    )
+
+
 class PullRequestReviewCommit(BaseDbModelMixin, Base):
     __tablename__ = "pr_request_commits"
 
