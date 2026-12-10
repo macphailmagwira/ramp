@@ -105,6 +105,30 @@ def test_every_registered_profile_is_covered_by_fixtures():
     assert {profile.id for profile in all_profiles()} == set(FIXTURES)
 
 
+def test_common_rules_cover_repo_root_and_generic_layout():
+    profile = resolve("fastapi")
+    expected = {
+        "makefile": "infra",
+        "Makefile": "infra",
+        "pyproject.toml": "infra",
+        "poetry.lock": "infra",
+        "tests/conftest.py": "tests",
+        "tests/framework/__init__.py": "tests",
+        "src/core/celery_app.py": "infra",
+        "src/features/framework/base.py": "shared",
+        "src/features/docs/enums.py": "services",
+        "outputs/storybook/story_book_app.json": "shared",
+    }
+    for path, layer in expected.items():
+        assert profile.layer_for(path) == layer, path
+
+
+def test_name_rules_are_case_insensitive():
+    profile = resolve("fastapi")
+    assert profile.layer_for("MAKEFILE") == "infra"
+    assert profile.layer_for("dockerfile") == "infra"
+
+
 def test_unmapped_path_raises_and_lists_every_gap():
     profile = resolve("fastapi")
     with pytest.raises(UnmappedPathError) as exc:
