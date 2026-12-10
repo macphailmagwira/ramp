@@ -19,6 +19,8 @@ from src.features.github.models import (
     PullRequestReviewCommit,  # noqa: F401
     RepositoryFile,  # noqa: F401
     RepositoryFunction,  # noqa: F401
+    RepositoryScanError,  # noqa: F401
+    ReviewMappingError,  # noqa: F401
 )
 from src.features.storybook.models import Storybook  # noqa: F401
 from src.features.user.models import User  # noqa: F401

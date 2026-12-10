@@ -24,6 +24,7 @@ from src.features.architecture.schema import (
     ArchitectureGraphResponse,
     ArchNode,
 )
+from src.features.framework.layers import LAYERS as _LAYER_DEFS
 from src.features.github.repository import (
     ConnectedRepositoryRepository,
     FileDependencyRepository,
@@ -55,18 +56,9 @@ Respond with valid JSON only, no markdown."""
 # 1. Layer classification (deterministic, with an optional LLM pass for unknowns)
 # ---------------------------------------------------------------------------
 
-# (id, label, default description). Order = order in the system map.
-LAYERS = [
-    ("ui", "UI / Frontend", "User-facing screens and components."),
-    ("api", "API", "HTTP entry points: routes, controllers and request/response schemas."),
-    ("auth", "Auth", "Login, signup, tokens, sessions and permissions."),
-    ("services", "Business Logic", "Core application logic, workflows and agents."),
-    ("data", "Data & Storage", "Models, database access and persistence."),
-    ("external", "External Services", "Clients and integrations with third-party systems."),
-    ("infra", "Infrastructure & Tooling", "Terraform, Docker, Nginx, scripts and project-level configuration."),
-    ("shared", "Shared & Config", "Utilities, configuration and cross-cutting helpers."),
-    ("tests", "Tests", "Automated tests."),
-]
+# Shared canonical layer list (id, label, default description).
+# Order = order in the system map.
+LAYERS = [(layer.id, layer.label, layer.description) for layer in _LAYER_DEFS]
 _ORDER = {lid: i for i, (lid, _, _) in enumerate(LAYERS)}
 _LAYER_IDS = set(_ORDER)
 
