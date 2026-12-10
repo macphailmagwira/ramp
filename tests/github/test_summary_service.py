@@ -74,7 +74,11 @@ async def test_generate_summaries_builds_validated_tree(monkeypatch):
     monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
 
     result = await generate_summaries(
-        SNAPSHOT, repo_id="repo", clone_url="https://example.com/repo.git", head_sha="abc1234"
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url="https://example.com/repo.git",
+        head_sha="abc1234",
+        framework="fastapi",
     )
 
     assert result["status"] == "ready"
@@ -86,15 +90,80 @@ async def test_generate_summaries_builds_validated_tree(monkeypatch):
     layers = {layer["id"]: layer for layer in result["layers"]}
     assert "auth" in layers
     assert "api" in layers
-    def paths_in(nodes):
-        found = []
-        for node in nodes:
-            if "path" in node:
-                found.append(node["path"])
-            found.extend(paths_in(node.get("children", [])))
-        return found
+    assert [item["path"] for item in layers["auth"]["files"]] == ["src/auth/jwt.py"]
+    assert [item["path"] for item in layers["api"]["files"]] == [
+        "src/features/github/router.py"
+    ]
+    assert "children" not in layers["auth"]
 
-    assert paths_in(layers["auth"]["children"]) == ["src/auth/jwt.py"]
+
+@pytest.mark.asyncio
+async def test_generate_summaries_fails_loudly_for_unknown_framework(monkeypatch):
+    async def fail_ask_repo(*args, **kwargs):
+        raise AssertionError("mapping failure must not call the LLM")
+
+    monkeypatch.setattr(summary_service, "ask_repo", fail_ask_repo)
+
+    result = await generate_summaries(
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="Laravel",
+    )
+
+    assert result["status"] == "failed"
+    assert result["error_type"] == "unsupported_framework"
+    assert result["framework"] == "Laravel"
+
+
+@pytest.mark.asyncio
+async def test_generate_summaries_fails_loudly_for_unmapped_path(monkeypatch):
+    async def fail_ask_repo(*args, **kwargs):
+        raise AssertionError("mapping failure must not call the LLM")
+
+    monkeypatch.setattr(summary_service, "ask_repo", fail_ask_repo)
+
+    snapshot = {
+        **SNAPSHOT,
+        "files": [{"path": "src/unknown/thing.rb", "additions": 1, "deletions": 0}],
+    }
+    result = await generate_summaries(
+        snapshot,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
+    )
+
+    assert result["status"] == "failed"
+    assert result["error_type"] == "unmapped_path"
+    assert result["paths"] == ["src/unknown/thing.rb"]
+
+
+@pytest.mark.asyncio
+async def test_generate_summaries_fails_loudly_for_missing_layer_summary(monkeypatch):
+    invalid = {
+        **VALID,
+        "layer_summaries": {"auth": "Auth expiry updated."},
+    }
+
+    async def fake_ask_repo(repo_id, question, **kwargs):
+        return json.dumps(invalid)
+
+    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+
+    result = await generate_summaries(
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
+    )
+
+    assert result["status"] == "failed"
+    assert result["error_type"] == "missing_layer_summary"
+    assert result["missing_layers"] == ["api"]
 
 
 @pytest.mark.asyncio
@@ -108,7 +177,11 @@ async def test_summary_prompt_contains_commit_diffs(monkeypatch):
     monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
 
     await generate_summaries(
-        SNAPSHOT, repo_id="repo", clone_url=None, head_sha="abc1234"
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
     )
 
     assert "Per-commit diffs" in prompts[0]
@@ -129,7 +202,11 @@ async def test_generate_summaries_retries_with_validation_error(monkeypatch):
     monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
 
     result = await generate_summaries(
-        SNAPSHOT, repo_id="repo", clone_url=None, head_sha="abc1234"
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
     )
 
     assert result["status"] == "ready"
@@ -145,7 +222,11 @@ async def test_generate_summaries_fails_after_retries(monkeypatch):
     monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
 
     result = await generate_summaries(
-        SNAPSHOT, repo_id="repo", clone_url=None, head_sha="abc1234"
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
     )
 
     assert result["status"] == "failed"

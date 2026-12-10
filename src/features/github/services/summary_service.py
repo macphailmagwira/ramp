@@ -14,7 +14,16 @@ from pydantic import BaseModel, Field, ValidationError
 
 from src.common.kilo_client import ask_repo
 from src.features.ai.bedrock import parse_json
-from src.features.architecture.service import LAYERS, _classify_files
+from src.features.framework import (
+    LAYER_IDS,
+    MissingLayerSummaryError,
+    UnmappedPathError,
+    UnsupportedFrameworkError,
+    layer_label,
+    map_files_to_layers,
+    ordered_layer_ids,
+    resolve,
+)
 
 logger = logging.getLogger("api-main.github.summaries")
 
@@ -57,7 +66,11 @@ def _patch_excerpt(patch: str | None) -> str:
     return patch
 
 
-def _build_prompt(snapshot: dict, correction: str = "") -> str:
+def _build_prompt(
+    snapshot: dict,
+    layers: dict[str, list[str]],
+    correction: str = "",
+) -> str:
     files = snapshot.get("files") or []
     commits = snapshot.get("commits") or []
     file_lines = "\n".join(
@@ -87,7 +100,11 @@ def _build_prompt(snapshot: dict, correction: str = "") -> str:
     commit_diff_text = "\n".join(commit_diff_lines)
     paths = [f.get("path") for f in files]
     shas = [c.get("sha") for c in commits]
-    layer_ids = ", ".join(lid for lid, _, _ in LAYERS)
+    required_layers = ordered_layer_ids(set(layers))
+    layer_lines = "\n".join(
+        f"- {lid} ({layer_label(lid)}): {len(layers[lid])} file(s) - {', '.join(layers[lid])}"
+        for lid in required_layers
+    )
     return f"""Summarize this pull request.
 
 PR description: {(snapshot.get('pr_meta') or {}).get('body') or '(none)'}
@@ -101,6 +118,9 @@ Commits:
 Per-commit diffs (the exact code changes in each commit):
 {commit_diff_text or '(none)'}
 
+Layers touched (use these exact ids):
+{layer_lines or '(none)'}
+
 Return ONLY this JSON shape:
 {{
   "pr": "one detailed paragraph summarizing the whole PR",
@@ -108,7 +128,7 @@ Return ONLY this JSON shape:
     {{"sha": "<exact sha from the list>", "title": "<exact first line of that commit message>",
       "summary": "detailed summary of the code changes in this commit's diff, not a restatement of the message", "files": ["<exact changed file path>", ...]}}
   ],
-  "layer_summaries": {{"<layer id>": "what changed in this layer and why"}},
+  "layer_summaries": {{"<layer id from Layers touched>": "what changed in this layer and why"}},
   "file_summaries": {{
     "<exact changed file path>": {{
       "overview": "detailed summary of this file's change",
@@ -125,12 +145,18 @@ Rules:
 - Use ONLY these commit shas: {shas}
 - Cover EVERY file path and EVERY commit sha listed above.
 - Each commit summary MUST describe the actual code changes shown in "Per-commit diffs" for that sha, never just rephrase the commit title.
-- Use ONLY these layer ids: {layer_ids}
+- Cover EVERY layer id listed under "Layers touched" with a non-empty summary.
+- Use ONLY these layer ids: {required_layers}
 - Keep "checks" as an empty list.
 {correction}"""
 
 
-def _validate_reply(data: Any, known_paths: set[str], known_shas: set[str]) -> SummaryReplySchema:
+def _validate_reply(
+    data: Any,
+    known_paths: set[str],
+    known_shas: set[str],
+    required_layers: set[str],
+) -> SummaryReplySchema:
     if not isinstance(data, dict):
         raise ValueError("expected a JSON object")
     reply = SummaryReplySchema.model_validate(data)
@@ -150,50 +176,37 @@ def _validate_reply(data: Any, known_paths: set[str], known_shas: set[str]) -> S
         extra = set(commit.files) - known_paths
         if extra:
             raise ValueError(f"commit {commit.sha} lists unknown files: {sorted(extra)}")
-    layer_ids = {lid for lid, _, _ in LAYERS}
-    unknown_layers = set(reply.layer_summaries) - layer_ids
+    unknown_layers = set(reply.layer_summaries) - LAYER_IDS
     if unknown_layers:
         raise ValueError(f"unknown layer ids: {sorted(unknown_layers)}")
+    missing_layers = required_layers - set(reply.layer_summaries)
+    if missing_layers:
+        raise MissingLayerSummaryError(missing_layers)
+    empty_layers = sorted(
+        lid for lid in required_layers if not reply.layer_summaries[lid].strip()
+    )
+    if empty_layers:
+        raise MissingLayerSummaryError(empty_layers)
     return reply
 
 
-def _folder_children(paths: list[str], file_summaries: dict[str, dict]) -> list[dict]:
-    root: dict[str, Any] = {}
-    for path in paths:
-        parts = path.split("/")
-        node = root
-        for part in parts[:-1]:
-            node = node.setdefault(part, {"_children": {}})["_children"]
-        node[parts[-1]] = {"path": path, "summary": file_summaries[path]}
-
-    def emit(children: dict[str, Any]) -> list[dict]:
-        result = []
-        for label, child in sorted(children.items()):
-            if "_children" in child:
-                result.append(
-                    {"id": label, "label": label, "summary": "", "children": emit(child["_children"])}
-                )
-            else:
-                result.append(child)
-        return result
-
-    return emit(root)
-
-
-def _build_layers(reply: SummaryReplySchema, layer_of: dict[str, str]) -> list[dict]:
-    paths = list(reply.file_summaries)
-    file_summaries = {path: item.model_dump() for path, item in reply.file_summaries.items()}
+def _build_layers(
+    reply: SummaryReplySchema,
+    layer_of: dict[str, list[str]],
+) -> list[dict]:
+    """High-level layers only: id, label, summary and the changed files."""
     layers = []
-    for lid, label, _ in LAYERS:
-        layer_files = [p for p in paths if layer_of.get(p) == lid]
-        if not layer_files:
-            continue
+    for lid in ordered_layer_ids(set(layer_of)):
+        files = [
+            {"path": path, "summary": reply.file_summaries[path].model_dump()}
+            for path in layer_of[lid]
+        ]
         layers.append(
             {
                 "id": lid,
-                "label": label,
-                "summary": reply.layer_summaries.get(lid, ""),
-                "children": _folder_children(layer_files, file_summaries),
+                "label": layer_label(lid),
+                "summary": reply.layer_summaries[lid].strip(),
+                "files": files,
             }
         )
     return layers
@@ -205,27 +218,71 @@ async def generate_summaries(
     repo_id: str,
     clone_url: str | None,
     head_sha: str,
+    framework: str | None,
 ) -> dict:
-    """Produce a validated summaries dict; never raises for bad model output."""
+    """Produce a validated, high-level summaries dict.
+
+    Mapping is deterministic and has no fallback: an unsupported framework or
+    an unmapped file returns a loud, typed failure for the caller to persist.
+    """
     files = snapshot.get("files") or []
     known_paths = {f.get("path") for f in files if f.get("path")}
     known_shas = {c.get("sha") for c in (snapshot.get("commits") or []) if c.get("sha")}
     if not known_paths:
         logger.error("PR summary skipped | repo=%s head_sha=%s reason=no-files", repo_id, head_sha)
-        return {"status": "failed", "error": "no changed files to summarize"}
+        return {"status": "failed", "error": "no changed files to summarize", "error_type": "no_files"}
 
+    try:
+        profile = resolve(framework)
+        layer_of = map_files_to_layers(profile, sorted(known_paths))
+    except UnsupportedFrameworkError as exc:
+        logger.error(
+            "PR summary mapping failed | repo=%s head_sha=%s framework=%s error=%s",
+            repo_id,
+            head_sha,
+            exc.framework,
+            exc,
+        )
+        return {
+            "status": "failed",
+            "error": str(exc),
+            "error_type": exc.error_type,
+            "framework": exc.framework,
+        }
+    except UnmappedPathError as exc:
+        logger.error(
+            "PR summary mapping failed | repo=%s head_sha=%s framework=%s paths=%s error=%s",
+            repo_id,
+            head_sha,
+            exc.framework,
+            exc.paths,
+            exc,
+        )
+        return {
+            "status": "failed",
+            "error": str(exc),
+            "error_type": exc.error_type,
+            "framework": exc.framework,
+            "paths": exc.paths,
+        }
+
+    required_layers = set(layer_of)
     started = time.monotonic()
-    prompt = _build_prompt(snapshot)
+    prompt = _build_prompt(snapshot, layer_of)
     logger.info(
-        "PR summary starting | repo=%s head_sha=%s files=%d commits=%d prompt_chars=%d max_attempts=%d",
+        "PR summary starting | repo=%s head_sha=%s framework=%s files=%d layers=%s commits=%d prompt_chars=%d max_attempts=%d",
         repo_id,
         head_sha,
+        profile.id,
         len(known_paths),
+        ordered_layer_ids(required_layers),
         len(known_shas),
         len(prompt),
         MAX_RETRIES,
     )
     last_error = "unknown error"
+    last_error_type = "summary_generation_failed"
+    missing_layers: list[str] = []
     for attempt in range(MAX_RETRIES):
         try:
             raw = await ask_repo(
@@ -252,9 +309,32 @@ async def generate_summaries(
             len(raw or ""),
         )
         try:
-            reply = _validate_reply(parse_json(raw), known_paths, known_shas)
+            reply = _validate_reply(
+                parse_json(raw), known_paths, known_shas, required_layers
+            )
+        except MissingLayerSummaryError as exc:
+            last_error = str(exc)
+            last_error_type = exc.error_type
+            missing_layers = exc.missing
+            logger.warning(
+                "PR summary missing layers | repo=%s head_sha=%s attempt=%d layers=%s",
+                repo_id,
+                head_sha,
+                attempt + 1,
+                exc.missing,
+            )
+            prompt = _build_prompt(
+                snapshot,
+                layer_of,
+                correction=(
+                    f"Your previous response was invalid: {last_error}\n"
+                    "Return ONLY corrected, complete, valid JSON."
+                ),
+            )
+            continue
         except (ValueError, TypeError, ValidationError) as exc:
             last_error = str(exc)
+            last_error_type = "summary_generation_failed"
             logger.warning(
                 "PR summary JSON invalid | repo=%s head_sha=%s attempt=%d error=%s response_preview=%r",
                 repo_id,
@@ -265,6 +345,7 @@ async def generate_summaries(
             )
             prompt = _build_prompt(
                 snapshot,
+                layer_of,
                 correction=(
                     f"Your previous response was invalid: {last_error}\n"
                     "Return ONLY corrected, complete, valid JSON."
@@ -272,7 +353,6 @@ async def generate_summaries(
             )
             continue
 
-        layer_of, _ = _classify_files(sorted(known_paths), [])
         layers = _build_layers(reply, layer_of)
         logger.info(
             "PR summary validated | repo=%s head_sha=%s attempt=%d layers=%d commits=%d elapsed_ms=%.1f",
@@ -286,6 +366,7 @@ async def generate_summaries(
         return {
             "status": "ready",
             "generated_at": datetime.now(timezone.utc).isoformat(),
+            "framework": profile.id,
             "pr": reply.pr,
             "commits": [item.model_dump() for item in reply.commits],
             "layers": layers,
@@ -299,8 +380,13 @@ async def generate_summaries(
         (time.monotonic() - started) * 1000,
         last_error,
     )
-    return {
+    result: dict[str, object] = {
         "status": "failed",
         "error": last_error,
+        "error_type": last_error_type,
+        "framework": profile.id,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if missing_layers:
+        result["missing_layers"] = missing_layers
+    return result
