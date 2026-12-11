@@ -62,6 +62,7 @@ pytest-mock = "^3.15.1"
 black = "^25.12.0"
 pre-commit = "^4.5.1"
 ipython = "^9.9.0"
+pytest-xdist = "^3.8.0"
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
@@ -70,7 +71,7 @@ build-backend = "poetry.core.masonry.api"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-addopts = "-v --cov=app --cov-report=term-missing --cov-report=html"
+addopts = "-v --cov=src --cov-report=term-missing --cov-report=html"
 asyncio_default_fixture_loop_scope = "session"
 
 [tool.coverage.run]
