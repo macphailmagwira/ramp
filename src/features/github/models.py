@@ -78,26 +78,114 @@ class GitHubAppInstallation(BaseDbModelMixin, Base):
 
 
 
-class PullRequestReview(BaseDbModelMixin, Base):
-    __tablename__ = "pr_review"
+class PullRequest(BaseDbModelMixin, Base):
+    __tablename__ = "pr_requests"
 
     connected_repo_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("connected_repository.id", ondelete="CASCADE"), index=True, nullable=False
     )
     pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
-    head_sha: Mapped[str] = mapped_column(String(40), nullable=False)
-    delivery_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     title: Mapped[str | None] = mapped_column(String(512), nullable=True)
     author: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
-    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
-    findings: Mapped[list] = mapped_column(JSONB, default=list)
+    pr_state: Mapped[str] = mapped_column(String(32), default="open", index=True)
+    latest_review_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("pr_request_commits.id", ondelete="SET NULL"), nullable=True
+    )
+
+    repo: Mapped["ConnectedRepository"] = relationship("ConnectedRepository")
+    reviews: Mapped[list["PullRequestReviewCommit"]] = relationship(
+        "PullRequestReviewCommit",
+        foreign_keys="[PullRequestReviewCommit.pr_id]",
+        back_populates="pull_request",
+        cascade="all, delete-orphan",
+    )
+
+    __table_args__ = (
+        UniqueConstraint("connected_repo_id", "pr_number", name="uq_pr_repo_number"),
+    )
+
+
+class ReviewMappingError(BaseDbModelMixin, Base):
+    """Durable record of a framework/layer mapping failure.
+
+    Written in the same transaction that marks the review failed. Repeated
+    failures for the same review/path/type increment ``count`` instead of
+    creating duplicate rows.
+    """
+
+    __tablename__ = "review_mapping_errors"
+
+    review_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pr_request_commits.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    connected_repo_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("connected_repository.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    framework: Mapped[str] = mapped_column(String(128), default="")
+    path: Mapped[str] = mapped_column(String(2048), default="")
+    error_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    count: Mapped[int] = mapped_column(Integer, default=1)
 
     __table_args__ = (
         UniqueConstraint(
-            "connected_repo_id", "pr_number", "head_sha",
-            name="uq_pr_review_repo_pr_sha",
+            "review_id", "error_type", "path", name="uq_review_mapping_error"
         ),
+    )
+
+
+class RepositoryScanError(BaseDbModelMixin, Base):
+    """Durable record of a repo-scan framework detection failure.
+
+    Scan detection has no fallback: when no framework profile matches, the
+    scan fails and this row captures the evidence needed to add a profile.
+    Repeat failures for the same repo/framework increment ``count``.
+    """
+
+    __tablename__ = "repository_scan_errors"
+
+    connected_repo_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("connected_repository.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    error_type: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    framework: Mapped[str] = mapped_column(String(128), default="")
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    detail: Mapped[dict] = mapped_column(JSONB, default=dict)
+    count: Mapped[int] = mapped_column(Integer, default=1)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "connected_repo_id", "error_type", "framework", name="uq_repository_scan_error"
+        ),
+    )
+
+
+class PullRequestReviewCommit(BaseDbModelMixin, Base):
+    __tablename__ = "pr_request_commits"
+
+    pr_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pr_requests.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    head_sha: Mapped[str] = mapped_column(String(40), nullable=False)
+    delivery_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
+    commit_sequence: Mapped[int] = mapped_column(Integer, default=1)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    findings: Mapped[list] = mapped_column(JSONB, default=list)
+    pr_meta: Mapped[dict] = mapped_column(JSONB, default=dict)
+    files: Mapped[list] = mapped_column(JSONB, default=list)
+    comments: Mapped[list] = mapped_column(JSONB, default=list)
+    commits: Mapped[list] = mapped_column(JSONB, default=list)
+    summaries: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+    pull_request: Mapped["PullRequest"] = relationship(
+        "PullRequest",
+        foreign_keys=[pr_id],
+        back_populates="reviews",
+    )
+
+    __table_args__ = (
+        UniqueConstraint("pr_id", "head_sha", name="uq_pr_commit_sha"),
     )
 
 
