@@ -18,12 +18,13 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.features.ai.bedrock import invoke_qwen
+from src.features.ai.bedrock import invoke_qwen, parse_json
 from src.features.architecture.repository import ArchitectureResultRepository
 from src.features.architecture.schema import (
-    ArchNode,
     ArchitectureGraphResponse,
+    ArchNode,
 )
+from src.features.framework.layers import LAYERS as _LAYER_DEFS
 from src.features.github.repository import (
     ConnectedRepositoryRepository,
     FileDependencyRepository,
@@ -55,17 +56,9 @@ Respond with valid JSON only, no markdown."""
 # 1. Layer classification (deterministic, with an optional LLM pass for unknowns)
 # ---------------------------------------------------------------------------
 
-# (id, label, default description). Order = order in the system map.
-LAYERS = [
-    ("ui", "UI / Frontend", "User-facing screens and components."),
-    ("api", "API", "HTTP entry points: routes, controllers and request/response schemas."),
-    ("services", "Business Logic", "Core application logic, workflows and agents."),
-    ("data", "Data & Storage", "Models, database access and persistence."),
-    ("external", "External Services", "Clients and integrations with third-party systems."),
-    ("infra", "Infrastructure & Tooling", "Terraform, Docker, Nginx, scripts and project-level configuration."),
-    ("shared", "Shared & Config", "Utilities, configuration and cross-cutting helpers."),
-    ("tests", "Tests", "Automated tests."),
-]
+# Shared canonical layer list (id, label, default description).
+# Order = order in the system map.
+LAYERS = [(layer.id, layer.label, layer.description) for layer in _LAYER_DEFS]
 _ORDER = {lid: i for i, (lid, _, _) in enumerate(LAYERS)}
 _LAYER_IDS = set(_ORDER)
 
@@ -74,6 +67,7 @@ _KEYWORDS = {
     "ui": "ui frontend components component pages page screens views templates static styles css hooks",
     "api": "api router routers route routes controller controllers endpoint endpoints "
            "handler handlers schema schemas dto main server wsgi asgi",
+    "auth": "auth login signup jwt token session sessions permission permissions role roles credential credentials",
     "data": "model models db database repository repositories repo dao orm entity entities "
             "migration migrations store sql",
     "external": "client clients integration integrations sdk gateway adapter adapters "
@@ -81,7 +75,7 @@ _KEYWORDS = {
     "services": "service services usecase usecases domain core logic business "
                 "worker workers task tasks job jobs engine "
                 "agent agents learn learning pipeline pipelines workflow workflows orchestrator",
-    "shared": "util utils helper helpers common config settings constants lib logging middleware auth",
+    "shared": "util utils helper helpers common config settings constants lib logging middleware",
 }
 _TOKEN_LAYER = {tok: layer for layer, words in _KEYWORDS.items() for tok in words.split()}
 _UI_EXT = {".tsx", ".jsx", ".vue", ".svelte", ".css", ".scss", ".html"}
@@ -226,22 +220,18 @@ async def _refine_guessed(
     refined = dict(layer_of)
 
     async def run(chunk: list[tuple[str, list[str], str]]) -> None:
-        async with sem:
-            try:
-                raw = await asyncio.to_thread(
-                    invoke_qwen, prompt=_placement_prompt(chunk), system=SYSTEM_PROMPT, max_tokens=1500
-                )
-            except Exception as e:
-                logger.warning("LLM placement call failed | error=%s", e)
-                return
-        placements = _parse_obj(raw).get("placements")
-        if not isinstance(placements, dict):
-            return
         known_dirs = {d for d, _, _ in chunk}
+        data = await _ask_json(
+            _placement_prompt(chunk),
+            sem,
+            lambda obj: _require_placements(obj, known_dirs),
+            max_tokens=1500,
+        )
+        placements = data.get("placements", {})
         for d, lid in placements.items():
             if d not in known_dirs and d == "(root)":
                 d = ""
-            if d not in known_dirs or lid not in _LAYER_IDS:
+            if d not in known_dirs:
                 continue
             for f in by_dir[d]:
                 if f in guessed:  # keyword-matched files are never overridden
@@ -478,12 +468,58 @@ def _build_architecture(files: list[str], edges: list[dict], layer_of: dict[str,
 # 3. LLM descriptions (labels only; never structure)
 # ---------------------------------------------------------------------------
 
-def _parse_obj(raw: str) -> dict:
-    try:
-        data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
-        return data if isinstance(data, dict) else {}
-    except json.JSONDecodeError:
-        return {}
+def _require_object(obj) -> dict:
+    if not isinstance(obj, dict):
+        raise ValueError("expected a JSON object")
+    return obj
+
+
+def _require_placements(obj, expected: set[str]) -> dict:
+    placements = _require_object(obj).get("placements")
+    if not isinstance(placements, dict):
+        raise ValueError('expected {"placements": {"<folder>": "<layer id>"}}')
+    valid = {k: v for k, v in placements.items() if k in expected and v in _LAYER_IDS}
+    if not valid:
+        raise ValueError("no valid folder/layer placements were returned")
+    return {"placements": valid}
+
+
+def _require_description(obj) -> dict:
+    value = _require_object(obj).get("description")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('expected {"description": "<non-empty string>"}')
+    return {"description": value.strip()}
+
+
+def _require_summary(obj) -> dict:
+    value = _require_object(obj).get("summary")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('expected {"summary": "<non-empty string>"}')
+    return {"summary": value.strip()}
+
+
+async def _ask_json(prompt: str, sem: asyncio.Semaphore, validate, *, max_tokens: int = 300) -> dict:
+    """Ask the LLM for JSON; on incomplete/invalid output, send the error back for correction."""
+    current = prompt
+    for attempt in range(3):
+        async with sem:
+            try:
+                raw = await asyncio.to_thread(
+                    invoke_qwen, prompt=current, system=SYSTEM_PROMPT, max_tokens=max_tokens
+                )
+            except Exception as e:
+                logger.warning("LLM call failed | attempt=%d error=%s", attempt + 1, e)
+                return {}
+        try:
+            return validate(parse_json(raw))
+        except (ValueError, TypeError) as e:
+            error = str(e)
+            logger.warning("Invalid LLM JSON | attempt=%d error=%s", attempt + 1, error)
+            current = (
+                f"{prompt}\n\nYour previous response was invalid: {error}\n"
+                "Return ONLY corrected, valid JSON with the required keys."
+            )
+    return {}
 
 
 def _text(v) -> str:
@@ -535,16 +571,6 @@ Respond with exactly this JSON:
 {{"summary": "2-3 sentence plain English overview of what this codebase is and how the layers fit together"}}"""
 
 
-async def _ask(prompt: str, sem: asyncio.Semaphore) -> dict:
-    async with sem:
-        try:
-            raw = await asyncio.to_thread(invoke_qwen, prompt=prompt, system=SYSTEM_PROMPT, max_tokens=300)
-        except Exception as e:
-            logger.warning("LLM description call failed | error=%s", e)
-            return {}
-    return _parse_obj(raw)
-
-
 async def _describe_tree(root: dict, project_context: str = "") -> None:
     """Mutates root in place. Safe to cancel: finished descriptions are kept, the rest have fallbacks."""
     _annotate(root)
@@ -567,12 +593,12 @@ async def _describe_tree(root: dict, project_context: str = "") -> None:
     sem = asyncio.Semaphore(CONCURRENCY)
 
     async def describe_node(n: dict) -> None:
-        data = await _ask(_node_prompt(n, project_context), sem)
+        data = await _ask_json(_node_prompt(n, project_context), sem, _require_description)
         if _text(data.get("description")):
             n["description"] = _text(data["description"])
 
     async def summarise() -> None:
-        data = await _ask(_summary_prompt(root, project_context), sem)
+        data = await _ask_json(_summary_prompt(root, project_context), sem, _require_summary)
         if _text(data.get("summary")):
             root["description"] = _text(data["summary"])
 
