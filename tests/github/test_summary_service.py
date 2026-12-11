@@ -42,7 +42,7 @@ SNAPSHOT = {
 VALID = {
     "pr": "Fixes token expiry.",
     "commits": [
-        {"sha": "abc1234", "title": "fix expiry", "summary": "Changes expiry.", "files": ["src/auth/jwt.py"]}
+        {"sha": "abc1234", "title": "fix expiry", "summary": "Changes expiry."}
     ],
     "layer_summaries": {"auth": "Auth expiry updated.", "api": "No API change."},
     "file_summaries": {
@@ -191,6 +191,33 @@ async def test_summary_prompt_requires_repo_context(monkeypatch):
     assert "src/auth/jwt.py" in prompt
     assert "abc1234" in prompt
     assert "Per-commit diffs" not in prompt
+    assert "PR description" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_extra_commit_files_from_agent_are_ignored(monkeypatch):
+    payload = {
+        **VALID,
+        "commits": [
+            {**VALID["commits"][0], "files": ["tests/test_account_cascade.py"]}
+        ],
+    }
+
+    async def fake_ask_repo(repo_id, question, **kwargs):
+        return json.dumps(payload)
+
+    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+
+    result = await generate_summaries(
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
+    )
+
+    assert result["status"] == "ready"
+    assert result["commits"][0]["sha"] == "abc1234"
 
 
 @pytest.mark.asyncio
@@ -266,6 +293,72 @@ async def test_generate_summaries_does_not_retry_timeouts(monkeypatch):
     assert result["status"] == "failed"
     assert result["error_type"] == "summary_timeout"
     assert "ReadTimeout" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_commit_shas_are_rejected(monkeypatch):
+    snapshot = {
+        **SNAPSHOT,
+        "commits": [
+            {"sha": "sha-one", "message": "one"},
+            {"sha": "sha-two", "message": "two"},
+        ],
+    }
+    duplicate = {
+        **VALID,
+        "commits": [
+            {"sha": "sha-one", "title": "one", "summary": "x"},
+            {"sha": "sha-one", "title": "one", "summary": "y"},
+        ],
+    }
+
+    async def fake_ask_repo(repo_id, question, **kwargs):
+        return json.dumps(duplicate)
+
+    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+
+    result = await generate_summaries(
+        snapshot,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
+    )
+
+    assert result["status"] == "failed"
+    assert "duplicate commit shas" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_commit_sha_mismatch_retries_with_correction(monkeypatch):
+    prompts = []
+
+    async def fake_ask_repo(repo_id, question, **kwargs):
+        prompts.append(question)
+        if len(prompts) == 1:
+            return json.dumps(
+                {
+                    **VALID,
+                    "commits": [
+                        {"sha": "wrongsha", "title": "x", "summary": "y"}
+                    ],
+                }
+            )
+        return json.dumps(VALID)
+
+    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+
+    result = await generate_summaries(
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
+    )
+
+    assert result["status"] == "ready"
+    assert len(prompts) == 2
+    assert "invalid" in prompts[1].lower()
 
 
 @pytest.mark.asyncio
