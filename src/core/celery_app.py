@@ -1,8 +1,10 @@
 import logging
+
 from celery import Celery
 from celery.signals import setup_logging
 
 from src.config import settings
+from src.config.logging_config import configure_logging
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,7 @@ app = Celery("ramp", broker=BROKER_URL, backend=RESULT_BACKEND)
 
 @setup_logging.connect
 def setup_celery_logging(**kwargs):
+    configure_logging()
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("celery.worker.strategy").setLevel(logging.WARNING)
