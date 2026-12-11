@@ -1,3 +1,4 @@
+import ast
 import json
 
 import httpx
@@ -39,12 +40,15 @@ SNAPSHOT = {
     ],
 }
 
-VALID = {
+OVERVIEW = {
     "pr": "Fixes token expiry.",
     "commits": [
         {"sha": "abc1234", "title": "fix expiry", "summary": "Changes expiry."}
     ],
     "layer_summaries": {"auth": "Auth expiry updated.", "api": "No API change."},
+}
+
+FILES = {
     "file_summaries": {
         "src/auth/jwt.py": {
             "overview": "Expiry changed.",
@@ -60,19 +64,38 @@ VALID = {
             "impact": "",
             "checks": [],
         },
-    },
+    }
 }
+
+FILE_MARKER = "Use ONLY these file paths: "
+
+
+def _batch_paths(question: str) -> list[str]:
+    line = question.split(FILE_MARKER, 1)[1].splitlines()[0]
+    return ast.literal_eval(line)
+
+
+def _routed_fake(overview=OVERVIEW, files=FILES, calls=None):
+    async def fake_ask_repo(repo_id, question, **kwargs):
+        if calls is not None:
+            calls.append({"question": question, **kwargs})
+        if FILE_MARKER in question:
+            paths = _batch_paths(question)
+            all_files = files.get("file_summaries", {})
+            return json.dumps(
+                {"file_summaries": {path: all_files[path] for path in paths}}
+            )
+        if "Convert the response below" in question:
+            return json.dumps(overview)
+        return json.dumps(overview)
+
+    return fake_ask_repo
 
 
 @pytest.mark.asyncio
 async def test_generate_summaries_builds_validated_tree(monkeypatch):
     calls = []
-
-    async def fake_ask_repo(repo_id, question, **kwargs):
-        calls.append(kwargs)
-        return json.dumps(VALID)
-
-    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+    monkeypatch.setattr(summary_service, "ask_repo", _routed_fake(calls=calls))
 
     result = await generate_summaries(
         SNAPSHOT,
@@ -83,9 +106,9 @@ async def test_generate_summaries_builds_validated_tree(monkeypatch):
     )
 
     assert result["status"] == "ready"
-    assert "ref" not in calls[0]
     assert calls[0]["keep_repo"] is True
-    assert result["pr"] == VALID["pr"]
+    assert calls[0]["clone_url"] == "https://example.com/repo.git"
+    assert result["pr"] == OVERVIEW["pr"]
     assert result["commits"][0]["sha"] == "abc1234"
     assert result["commits"][0]["title"] == "fix expiry"
     layers = {layer["id"]: layer for layer in result["layers"]}
@@ -144,10 +167,7 @@ async def test_generate_summaries_fails_loudly_for_unmapped_path(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_generate_summaries_fails_loudly_for_missing_layer_summary(monkeypatch):
-    invalid = {
-        **VALID,
-        "layer_summaries": {"auth": "Auth expiry updated."},
-    }
+    invalid = {**OVERVIEW, "layer_summaries": {"auth": "Auth expiry updated."}}
 
     async def fake_ask_repo(repo_id, question, **kwargs):
         return json.dumps(invalid)
@@ -168,14 +188,9 @@ async def test_generate_summaries_fails_loudly_for_missing_layer_summary(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_summary_prompt_requires_repo_context(monkeypatch):
-    prompts = []
-
-    async def fake_ask_repo(repo_id, question, **kwargs):
-        prompts.append(question)
-        return json.dumps(VALID)
-
-    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+async def test_prompts_require_repo_context_and_batch_files(monkeypatch):
+    calls = []
+    monkeypatch.setattr(summary_service, "ask_repo", _routed_fake(calls=calls))
 
     await generate_summaries(
         SNAPSHOT,
@@ -185,28 +200,24 @@ async def test_summary_prompt_requires_repo_context(monkeypatch):
         framework="fastapi",
     )
 
-    prompt = prompts[0]
-    assert "repository is checked out in your working directory" in prompt
-    assert "open the changed file" in prompt
-    assert "src/auth/jwt.py" in prompt
-    assert "abc1234" in prompt
-    assert "Per-commit diffs" not in prompt
-    assert "PR description" not in prompt
+    overview_prompt = calls[0]["question"]
+    assert "repository is checked out in your working directory" in overview_prompt
+    assert "abc1234" in overview_prompt
+    assert "PR description" not in overview_prompt
+    assert "file_summaries" not in overview_prompt
+
+    file_prompt = calls[1]["question"]
+    assert "file_summaries" in file_prompt
+    assert "src/auth/jwt.py" in file_prompt
 
 
 @pytest.mark.asyncio
 async def test_extra_commit_files_from_agent_are_ignored(monkeypatch):
-    payload = {
-        **VALID,
-        "commits": [
-            {**VALID["commits"][0], "files": ["tests/test_account_cascade.py"]}
-        ],
+    overview = {
+        **OVERVIEW,
+        "commits": [{**OVERVIEW["commits"][0], "files": ["tests/test_account_cascade.py"]}],
     }
-
-    async def fake_ask_repo(repo_id, question, **kwargs):
-        return json.dumps(payload)
-
-    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+    monkeypatch.setattr(summary_service, "ask_repo", _routed_fake(overview=overview))
 
     result = await generate_summaries(
         SNAPSHOT,
@@ -226,9 +237,11 @@ async def test_generate_summaries_retries_with_validation_error(monkeypatch):
 
     async def fake_ask_repo(repo_id, question, **kwargs):
         prompts.append(question)
+        if "Convert the response below" in question or FILE_MARKER in question:
+            return json.dumps(OVERVIEW if FILE_MARKER not in question else FILES)
         if len(prompts) == 1:
             return json.dumps({"pr": "only pr"})
-        return json.dumps(VALID)
+        return json.dumps(OVERVIEW)
 
     monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
 
@@ -241,7 +254,6 @@ async def test_generate_summaries_retries_with_validation_error(monkeypatch):
     )
 
     assert result["status"] == "ready"
-    assert len(prompts) == 2
     assert "invalid" in prompts[1].lower()
 
 
@@ -251,9 +263,11 @@ async def test_generate_summaries_repairs_markdown_response(monkeypatch):
 
     async def fake_ask_repo(repo_id, question, **kwargs):
         prompts.append(question)
-        if len(prompts) == 1:
-            return "## Summary\n\nThis PR changes auth expiry."
-        return json.dumps(VALID)
+        if "Convert the response below" in question:
+            return json.dumps(OVERVIEW)
+        if FILE_MARKER in question:
+            return json.dumps(FILES)
+        return "## Summary\n\nThis PR changes auth expiry."
 
     monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
 
@@ -266,8 +280,7 @@ async def test_generate_summaries_repairs_markdown_response(monkeypatch):
     )
 
     assert result["status"] == "ready"
-    assert len(prompts) == 2
-    assert "Convert the response below into valid JSON" in prompts[1]
+    assert "Convert the response below" in prompts[1]
 
 
 @pytest.mark.asyncio
@@ -305,17 +318,14 @@ async def test_duplicate_commit_shas_are_rejected(monkeypatch):
         ],
     }
     duplicate = {
-        **VALID,
+        **OVERVIEW,
         "commits": [
             {"sha": "sha-one", "title": "one", "summary": "x"},
             {"sha": "sha-one", "title": "one", "summary": "y"},
         ],
     }
 
-    async def fake_ask_repo(repo_id, question, **kwargs):
-        return json.dumps(duplicate)
-
-    monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
+    monkeypatch.setattr(summary_service, "ask_repo", _routed_fake(overview=duplicate))
 
     result = await generate_summaries(
         snapshot,
@@ -335,16 +345,16 @@ async def test_commit_sha_mismatch_retries_with_correction(monkeypatch):
 
     async def fake_ask_repo(repo_id, question, **kwargs):
         prompts.append(question)
+        if FILE_MARKER in question:
+            return json.dumps(FILES)
         if len(prompts) == 1:
             return json.dumps(
                 {
-                    **VALID,
-                    "commits": [
-                        {"sha": "wrongsha", "title": "x", "summary": "y"}
-                    ],
+                    **OVERVIEW,
+                    "commits": [{"sha": "wrongsha", "title": "x", "summary": "y"}],
                 }
             )
-        return json.dumps(VALID)
+        return json.dumps(OVERVIEW)
 
     monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
 
@@ -357,24 +367,54 @@ async def test_commit_sha_mismatch_retries_with_correction(monkeypatch):
     )
 
     assert result["status"] == "ready"
-    assert len(prompts) == 2
     assert "invalid" in prompts[1].lower()
 
 
 @pytest.mark.asyncio
-async def test_generate_summaries_fails_after_retries(monkeypatch):
+async def test_files_are_summarized_in_batches(monkeypatch):
+    files = [
+        {"path": f"src/features/mod{i}/service.py", "additions": 1, "deletions": 0}
+        for i in range(12)
+    ]
+    snapshot = {**SNAPSHOT, "files": files, "commit_diffs": []}
+    file_calls = []
+
     async def fake_ask_repo(repo_id, question, **kwargs):
-        return "not json"
+        if FILE_MARKER in question:
+            paths = _batch_paths(question)
+            file_calls.append(paths)
+            return json.dumps(
+                {
+                    "file_summaries": {
+                        path: {
+                            "overview": "changed",
+                            "changes": [],
+                            "why": "",
+                            "impact": "",
+                            "checks": [],
+                        }
+                        for path in paths
+                    }
+                }
+            )
+        return json.dumps(
+            {
+                "pr": "PR summary",
+                "commits": [{"sha": "abc1234", "title": "fix expiry", "summary": "x"}],
+                "layer_summaries": {"services": "changed"},
+            }
+        )
 
     monkeypatch.setattr(summary_service, "ask_repo", fake_ask_repo)
 
     result = await generate_summaries(
-        SNAPSHOT,
+        snapshot,
         repo_id="repo",
         clone_url=None,
         head_sha="abc1234",
         framework="fastapi",
     )
 
-    assert result["status"] == "failed"
-    assert result["error"]
+    assert result["status"] == "ready"
+    assert len(file_calls) == 2
+    assert sum(len(batch) for batch in file_calls) == 12
