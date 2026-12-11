@@ -50,7 +50,6 @@ class CommitSummarySchema(BaseModel):
     sha: str
     title: str = ""
     summary: str = Field(min_length=1)
-    files: list[str] = Field(default_factory=list)
 
 
 class SummaryReplySchema(BaseModel):
@@ -99,7 +98,6 @@ def _build_prompt(
 
 Summarize this pull request.
 
-PR description: {(snapshot.get('pr_meta') or {}).get('body') or '(none)'}
 PR head SHA: {head_sha}
 
 The repository is checked out in your working directory. Use it as the source of truth.
@@ -120,7 +118,7 @@ Return ONLY this JSON shape:
   "pr": "one detailed paragraph summarizing the whole PR",
   "commits": [
     {{"sha": "<exact sha from the list>", "title": "<exact first line of that commit message>",
-      "summary": "detailed summary of the code changes in this commit's files, based on the repo", "files": ["<exact changed file path>", ...]}}
+      "summary": "detailed summary of the code changes in this commit's files, based on the repo"}}
   ],
   "layer_summaries": {{"<layer id from Layers touched>": "what changed in this layer and why"}},
   "file_summaries": {{
@@ -158,7 +156,7 @@ Convert the response below into valid JSON matching this exact shape.
 
 {{
   "pr": "string",
-  "commits": [{{"sha": "string", "title": "string", "summary": "string", "files": ["string"]}}],
+  "commits": [{{"sha": "string", "title": "string", "summary": "string"}}],
   "layer_summaries": {{"<layer id>": "string"}},
   "file_summaries": {{"<file path>": {{"overview": "string", "changes": ["string"], "why": "string", "impact": "string", "checks": []}}}}
 }}
@@ -189,16 +187,20 @@ def _validate_reply(
     extra_paths = set(reply.file_summaries) - known_paths
     if extra_paths:
         raise ValueError(f"unknown file paths: {sorted(extra_paths)}")
-    commit_shas = {c.sha for c in reply.commits}
+    shas = [c.sha for c in reply.commits]
+    if len(reply.commits) != len(known_shas):
+        raise ValueError(
+            f"expected {len(known_shas)} commit summaries, got {len(reply.commits)}"
+        )
+    if len(set(shas)) != len(shas):
+        duplicates = sorted({sha for sha in shas if shas.count(sha) > 1})
+        raise ValueError(f"duplicate commit shas: {duplicates}")
+    commit_shas = set(shas)
     if commit_shas != known_shas:
         raise ValueError(
             f"commit shas must match exactly; missing={sorted(known_shas - commit_shas)} "
             f"unknown={sorted(commit_shas - known_shas)}"
         )
-    for commit in reply.commits:
-        extra = set(commit.files) - known_paths
-        if extra:
-            raise ValueError(f"commit {commit.sha} lists unknown files: {sorted(extra)}")
     unknown_layers = set(reply.layer_summaries) - LAYER_IDS
     if unknown_layers:
         raise ValueError(f"unknown layer ids: {sorted(unknown_layers)}")
@@ -434,6 +436,8 @@ async def generate_summaries(
                 head_sha,
                 correction=(
                     f"Your previous response was invalid: {last_error}\n"
+                    f"Return exactly {len(known_shas)} commits, each with a unique sha "
+                    f"from this list: {sorted(known_shas)}.\n"
                     "Return ONLY corrected, complete, valid JSON."
                 ),
             )
