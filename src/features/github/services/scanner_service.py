@@ -38,11 +38,12 @@ import uuid
 from pathlib import Path
 from typing import List
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.constants import API_MAIN_LOGGER_NAME_PREFIX
-from src.features.github.models import ConnectedRepository
+from src.features.framework import UnsupportedFrameworkError, detect as detect_framework
+from src.features.github.models import ConnectedRepository, RepositoryScanError
 from src.features.github.repository import RepositoryFileRepository
 from src.features.github.services.dependency_service import DependencyGraphService
 from src.features.github.services.symbol_service import SymbolExtractionService
@@ -96,6 +97,19 @@ SCAN_STEPS = [
     ("generating_docs", 95),
     ("complete", 100),
 ]
+
+# Manifest files the framework profiles use to detect a repository.
+MANIFEST_NAMES = {
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "Gemfile",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+}
 
 
 async def _update_scan_status(
@@ -274,7 +288,25 @@ class RepoScannerService:
                 connected_repo_id, len(file_contents),
             )
 
-            # --- Step 4: Dependency graph ------------------------------------
+            # --- Step 4: Detect framework (fail loudly if unsupported) ------
+            profile, tech_stack = await self._detect_framework(
+                db, connected_repo_id, files, contents
+            )
+            await db.execute(
+                update(ConnectedRepository)
+                .where(ConnectedRepository.id == connected_repo_id)
+                .values(framework=profile.id, tech_stack=json.dumps(tech_stack))
+            )
+            await db.commit()
+            logger.info(
+                "Framework detected | repo=%s framework=%s label=%s tech_stack=%s",
+                connected_repo_id,
+                profile.id,
+                profile.label,
+                tech_stack,
+            )
+
+            # --- Step 5: Dependency graph ------------------------------------
             await _update_scan_status(db, connected_repo_id, "mapping_deps", 40)
             logger.info("Parsing dependencies | repo=%s", connected_repo_id)
             dep_service = DependencyGraphService(self.file_repo.db)
@@ -287,7 +319,7 @@ class RepoScannerService:
                 connected_repo_id, edge_count, len(file_contents),
             )
 
-            # --- Step 5: Symbol extraction ------------------------------------
+            # --- Step 6: Symbol extraction ------------------------------------
             await _update_scan_status(db, connected_repo_id, "extracting_symbols", 60)
             logger.info("Extracting symbols | repo=%s", connected_repo_id)
             sym_service = SymbolExtractionService(self.file_repo.db)
@@ -302,7 +334,7 @@ class RepoScannerService:
                 connected_repo_id, sym_count,
             )
 
-            # --- Step 6: Call graph --------------------------------------------
+            # --- Step 7: Call graph --------------------------------------------
             await _update_scan_status(db, connected_repo_id, "building_call_graph", 80)
             call_count = await sym_service.build_call_graph(
                 connected_repo_id, file_contents
@@ -315,18 +347,7 @@ class RepoScannerService:
                 connected_repo_id, call_count,
             )
 
-            # --- Step 7: Detect framework + mark scan complete ----------------
-            framework, tech_stack = self._detect_framework(files, contents)
-            await db.execute(
-                update(ConnectedRepository)
-                .where(ConnectedRepository.id == connected_repo_id)
-                .values(framework=framework, tech_stack=json.dumps(tech_stack))
-            )
-            await db.commit()
-            logger.info(
-                "Framework detected | repo=%s framework=%s tech_stack=%s",
-                connected_repo_id, framework, tech_stack,
-            )
+            # --- Step 8: Mark scan complete -----------------------------------
             await _update_scan_status(db, connected_repo_id, "complete", 100)
             logger.info(
                 "Scan complete | repo=%s total_files=%d edges=%d symbols=%d calls=%d",
@@ -406,15 +427,94 @@ class RepoScannerService:
         )
         return contents
 
-    def _detect_framework(
-        self, files: List[dict], contents: dict[str, str]
-    ) -> tuple[str | None, list[str]]:
+    def _manifest_contents(self, contents: dict[str, str]) -> dict[str, str]:
+        """Return only the manifests the framework profiles read."""
+        return {
+            path: text
+            for path, text in contents.items()
+            if Path(path).name in MANIFEST_NAMES
+        }
+
+    async def _detect_framework(
+        self,
+        db: AsyncSession,
+        connected_repo_id: uuid.UUID,
+        files: List[dict],
+        contents: dict[str, str],
+    ):
+        """Detect the framework through the shared profile library.
+
+        There is no fallback: an unsupported repo fails the scan and the
+        evidence is recorded in ``repository_scan_errors``.
         """
-        Best-effort framework detection from file contents + names.
-        Returns (primary_framework, tech_stack_list).
-        """
+        manifests = self._manifest_contents(contents)
+        paths = [f["path"] for f in files]
+        try:
+            profile = detect_framework(paths, manifests)
+        except UnsupportedFrameworkError as exc:
+            await self._record_scan_error(
+                db, connected_repo_id, exc, files, manifests
+            )
+            raise
+        return profile, self._detect_tech_stack(files, contents, profile)
+
+    async def _record_scan_error(
+        self,
+        db: AsyncSession,
+        connected_repo_id: uuid.UUID,
+        exc: UnsupportedFrameworkError,
+        files: List[dict],
+        manifests: dict[str, str],
+    ) -> None:
+        detail = {
+            "file_count": len(files),
+            "manifest_paths": sorted(manifests),
+            "sample_paths": [f["path"] for f in files[:20]],
+        }
+        message = str(exc)
+        framework = exc.framework
+        logger.error(
+            "Framework detection failed | repo=%s framework=%s error_type=%s "
+            "file_count=%d manifests=%s sample_paths=%s message=%s",
+            connected_repo_id,
+            framework,
+            exc.error_type,
+            len(files),
+            detail["manifest_paths"],
+            detail["sample_paths"],
+            message,
+        )
+        existing = (
+            await db.execute(
+                select(RepositoryScanError).where(
+                    RepositoryScanError.connected_repo_id == connected_repo_id,
+                    RepositoryScanError.error_type == exc.error_type,
+                    RepositoryScanError.framework == framework,
+                )
+            )
+        ).scalars().first()
+        if existing is not None:
+            existing.count += 1
+            existing.message = message
+            existing.detail = detail
+            return
+        db.add(
+            RepositoryScanError(
+                connected_repo_id=connected_repo_id,
+                error_type=exc.error_type,
+                framework=framework,
+                message=message,
+                detail=detail,
+                count=1,
+            )
+        )
+
+    def _detect_tech_stack(
+        self, files: List[dict], contents: dict[str, str], profile
+    ) -> list[str]:
+        """Human-readable tech list for display. Detection is profile-driven."""
         names = {f["name"].lower(): f["path"] for f in files}
-        tech: set[str] = set()
+        tech: set[str] = {profile.label}
 
         # --- Node / JS / TS ecosystem (package.json) ---
         pj = names.get("package.json")
@@ -443,8 +543,6 @@ class RepoScannerService:
                 tech.add("Angular")
             if "typescript" in d:
                 tech.add("TypeScript")
-            if not tech:
-                tech.add("Node.js")
 
         # --- Python ecosystem (pyproject.toml / requirements.txt) ---
         py = next(
@@ -484,19 +582,7 @@ class RepoScannerService:
             if n == "composer.json":
                 tech.add("PHP/Laravel")
 
-        # --- Primary framework (by priority) ---
-        priority = [
-            "Next.js", "React", "Vue", "Angular", "Svelte",
-            "Express", "NestJS", "Vite", "FastAPI", "Django", "Flask",
-            "Python", "Node.js", "Go", "Rust", "Java/Spring",
-            "Ruby on Rails", "PHP/Laravel",
-        ]
-        primary = next((p for p in priority if p in tech), None)
-        if not primary:
-            langs = {f.get("language") for f in files if f.get("language")}
-            primary = sorted(langs)[0] if langs else None
-
-        return primary, sorted(tech)
+        return sorted(tech)
 
 
     async def _clone(

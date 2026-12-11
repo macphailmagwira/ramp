@@ -100,8 +100,19 @@ class ConnectedRepositoryRetrieveSchema(BaseModel):
         return v
 
 
-class PullRequestReviewRetrieveSchema(BaseModel):
+class PullRequestCommitSchema(BaseModel):
     id: uuid.UUID
+    head_sha: str
+    commit_sequence: int
+    status: str
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class PullRequestRetrieveSchema(BaseModel):
+    id: uuid.UUID
+    pr_id: uuid.UUID
     connected_repo_id: uuid.UUID
     repo_full_name: str
     pr_number: int
@@ -109,7 +120,36 @@ class PullRequestReviewRetrieveSchema(BaseModel):
     title: str | None = None
     author: str | None = None
     status: str
+    pr_state: str
     findings_count: int = 0
+    commit_count: int = 0
+    commits: List[PullRequestCommitSchema] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class PullRequestReviewDetailSchema(BaseModel):
+    id: uuid.UUID
+    pr_id: uuid.UUID
+    connected_repo_id: uuid.UUID
+    repo_full_name: str
+    pr_number: int
+    head_sha: str
+    commit_sequence: int
+    status: str
+    pr_state: str
+    title: str | None = None
+    author: str | None = None
+    summary: str | None = None
+    findings: List[Any] = Field(default_factory=list)
+    pr_meta: dict[str, Any] = Field(default_factory=dict)
+    files: List[Any] = Field(default_factory=list)
+    comments: List[Any] = Field(default_factory=list)
+    commits: List[Any] = Field(default_factory=list)
+    summaries: dict[str, Any] = Field(default_factory=dict)
+    checks: List[Any] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
