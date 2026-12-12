@@ -16,6 +16,7 @@ from src.features.github.models import (
     PullRequestReviewCommit,
     ReviewMappingError,
 )
+from src.features.github.services.app_service import GitHubAppService
 from src.features.github.services.review_data_service import GitHubReviewDataService
 from src.features.github.services.review_inbox_service import ReviewInboxService
 from src.features.github.services.scanner_service import RepoScannerService
@@ -24,10 +25,13 @@ from src.features.github.services.summary_service import generate_summaries
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.scanner.tasks")
 review_logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.review.tasks")
 
-_MAPPING_ERROR_TYPES = {"unsupported_framework", "unmapped_path", "missing_layer_summary"}
+# Summary outcomes that complete the review normally.
+_COMPLETED_SUMMARY_STATUSES = {"ready", "no_changes", "unsupported_framework"}
 
-# Deterministic failures: retrying the whole PR pipeline cannot fix them.
-_NON_RETRYABLE_SUMMARY_ERRORS = _MAPPING_ERROR_TYPES | {"no_files", "summary_timeout"}
+_MAPPING_ERROR_TYPES = {"unsupported_framework", "unmapped_path"}
+
+# Retrying the whole PR pipeline is unlikely to fix these.
+_NON_RETRYABLE_SUMMARY_ERRORS = _MAPPING_ERROR_TYPES | {"summary_timeout"}
 
 
 class NonRetryableReviewError(RuntimeError):
@@ -51,8 +55,6 @@ async def _record_mapping_errors(db, review, repo, result: dict) -> None:
     message = str(result.get("error") or "")
     if error_type == "unmapped_path":
         paths = result.get("paths") or [""]
-    elif error_type == "missing_layer_summary":
-        paths = [f"layer:{layer}" for layer in (result.get("missing_layers") or [""])]
     else:
         paths = [""]
 
@@ -97,7 +99,7 @@ async def _record_mapping_errors(db, review, repo, result: dict) -> None:
     default_retry_delay=60,
     acks_late=True,
 )
-def scan_repository_task( 
+def scan_repository_task(
     self,
     connected_repo_id: str,
     user_id: str,
@@ -288,28 +290,41 @@ def review_pr_task(self, review_id: str):
                         payload_bytes(snapshot),
                         len(snapshot.get("files") or []),
                     )
+                    clone_token = await GitHubAppService().get_installation_token(
+                        installation.installation_id
+                    )
                     result = await generate_summaries(
                         snapshot,
                         repo_id=str(repo.id),
                         clone_url=repo.clone_url,
                         head_sha=review.head_sha,
                         framework=repo.framework,
-                        pr_number=pull_request.pr_number,
+                        clone_token=clone_token,
                     )
                     review.summaries = result
+                    status = result.get("status")
                     elapsed_ms = (time.monotonic() - summary_started) * 1000
                     review_logger.debug(
                         "PR review summaries stage done | review=%s stage=generate-summaries status=%s error_type=%s result_bytes=%d elapsed_ms=%.1f",
                         review_id,
-                        result.get("status"),
+                        status,
                         result.get("error_type"),
                         payload_bytes(result),
                         elapsed_ms,
                     )
-                    if result.get("status") == "ready":
+                    if status == "unsupported_framework":
+                        await _record_mapping_errors(
+                            db,
+                            review,
+                            repo,
+                            {"error_type": status, "error": result.get("message")},
+                        )
+
+                    if status in _COMPLETED_SUMMARY_STATUSES:
                         review_logger.info(
-                            "PR summaries ready | review=%s layers=%d commits=%d elapsed_ms=%.1f",
+                            "PR summaries done | review=%s status=%s layers=%d commits=%d elapsed_ms=%.1f",
                             review_id,
+                            status,
                             len(result.get("layers") or []),
                             len(result.get("commits") or []),
                             elapsed_ms,
@@ -323,14 +338,13 @@ def review_pr_task(self, review_id: str):
                             result.get("error"),
                             elapsed_ms,
                         )
-                        raise (
-                            NonRetryableReviewError(
-                                f"Summaries failed for review {review_id}: {result.get('error')}"
-                            )
+                        error_class = (
+                            NonRetryableReviewError
                             if _is_non_retryable_summary_failure(result)
-                            else RuntimeError(
-                                f"Summaries failed for review {review_id}: {result.get('error')}"
-                            )
+                            else RuntimeError
+                        )
+                        raise error_class(
+                            f"Summaries failed for review {review_id}: {result.get('error')}"
                         )
 
                 stage = "append-inbox"
