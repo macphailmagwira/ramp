@@ -9,7 +9,6 @@ from src.features.github.services.app_service import GitHubAppService
 
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.review.data")
 MAX_PAGES = 30
-MAX_COMMIT_DIFFS = 30
 PER_PAGE = 100
 
 
@@ -61,6 +60,43 @@ class GitHubReviewDataService:
             if len(items) < PER_PAGE:
                 break
         return results
+
+    async def _get_commit_diff(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+    ) -> dict:
+        """Parents and all changed files of one commit. Raises rather than returning a partial diff."""
+        files: list = []
+        payload: dict = {}
+        for page in range(1, MAX_PAGES + 1):
+            response = await client.get(url, params={"per_page": PER_PAGE, "page": page})
+            if response.status_code != 200:
+                logger.warning(
+                    "Commit diff request failed | url=%s status=%d",
+                    url,
+                    response.status_code,
+                )
+                raise RuntimeError(
+                    f"GitHub API returned {response.status_code} for {url}"
+                )
+            payload = response.json()
+            files.extend(payload.get("files") or [])
+            if "next" not in response.links:
+                break
+        return {
+            "parents": [p["sha"] for p in payload.get("parents") or []],
+            "patches": [
+                {
+                    "path": item.get("filename"),
+                    "status": item.get("status"),
+                    "additions": item.get("additions", 0),
+                    "deletions": item.get("deletions", 0),
+                    "patch": item.get("patch"),
+                }
+                for item in files
+            ],
+        }
 
     async def fetch_snapshot(
         self,
@@ -127,58 +163,27 @@ class GitHubReviewDataService:
             commits = await _part("commits", self._get_all(client, f"{pulls}/commits"))
             commit_diffs = []
             logger.debug(
-                "PR snapshot commit diffs starting | repo=%s/%s pr_number=%d commits=%d limit=%d",
+                "PR snapshot commit diffs starting | repo=%s/%s pr_number=%d commits=%d",
                 owner,
                 repo,
                 pr_number,
                 len(commits),
-                MAX_COMMIT_DIFFS,
             )
-            for commit in commits[:MAX_COMMIT_DIFFS]:
+            for commit in commits:
                 sha = commit.get("sha")
                 if not sha:
                     continue
                 commit_started = time.monotonic()
-                try:
-                    response = await client.get(f"{base}/commits/{sha}")
-                except httpx.HTTPError as exc:
-                    logger.warning(
-                        "Commit diff request failed | repo=%s/%s sha=%s error=%s",
-                        owner,
-                        repo,
-                        sha,
-                        exc,
-                    )
-                    continue
-                if response.status_code != 200:
-                    logger.warning(
-                        "Commit diff request failed | repo=%s/%s sha=%s status=%d",
-                        owner,
-                        repo,
-                        sha,
-                        response.status_code,
-                    )
-                    continue
-                payload = response.json()
-                patches = [
-                    {
-                        "path": item.get("filename"),
-                        "status": item.get("status"),
-                        "additions": item.get("additions", 0),
-                        "deletions": item.get("deletions", 0),
-                        "patch": item.get("patch"),
-                    }
-                    for item in payload.get("files", [])
-                ]
-                commit_diffs.append({"sha": sha, "patches": patches})
+                diff = await self._get_commit_diff(client, f"{base}/commits/{sha}")
+                commit_diffs.append({"sha": sha, **diff})
                 logger.debug(
                     "PR snapshot commit diff | repo=%s/%s pr_number=%d sha=%s patches=%d bytes=%d elapsed_ms=%.1f",
                     owner,
                     repo,
                     pr_number,
                     sha,
-                    len(patches),
-                    payload_bytes(patches),
+                    len(diff.get("patches") or []),
+                    payload_bytes(diff),
                     (time.monotonic() - commit_started) * 1000,
                 )
             logger.debug(

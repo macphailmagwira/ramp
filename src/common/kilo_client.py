@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import inspect
 import json
 import logging
@@ -6,8 +7,9 @@ import os
 import re
 import shutil
 import time
+import uuid
 from pathlib import Path
-from typing import AsyncIterator, Callable, Optional
+from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
 import httpx
 
@@ -17,6 +19,7 @@ from src.config.logging_config import payload_bytes
 logger = logging.getLogger("api-main.common.kilo_client")
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
+_COMMIT_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 class KiloError(Exception):
@@ -64,16 +67,62 @@ async def _fetch_pr_head(path: Path, pr_number: int) -> None:
         raise KiloError(f"git fetch PR head failed: {detail}")
 
 
+def _git_env(clone_url: str, token: Optional[str]) -> dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if token:
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = f"http.{clone_url}.extraHeader"
+        env["GIT_CONFIG_VALUE_0"] = f"Authorization: Basic {basic}"
+    return env
+
+
+async def _git(args: list[str], env: dict[str, str]) -> None:
+    process = await asyncio.create_subprocess_exec(
+        "git",
+        *args,
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    if process.returncode != 0:
+        detail = stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip()
+        command = args[2] if args[0] == "-C" else args[0]
+        raise KiloError(f"git {command} failed: {detail}")
+
+
+async def _fetch_extra_shas(path: Path, shas: Sequence[str], env: dict[str, str]) -> None:
+    repo_dir = ["-C", str(path)]
+    for sha in shas:
+        if not _COMMIT_SHA.fullmatch(sha):
+            raise ValueError(f"Invalid fetch_sha: {sha!r}")
+        await _git([*repo_dir, "fetch", "--depth", "1", "origin", sha], env)
+
+
 async def ensure_repo(
     repo_id: str,
     clone_url: str,
     *,
     ref: Optional[str] = None,
     pr_number: Optional[int] = None,
+    commit_sha: Optional[str] = None,
+    token: Optional[str] = None,
+    fetch_shas: Sequence[str] = (),
     depth: int = 1,
     max_size_mb: Optional[int] = None,
     repos_dir: Optional[Path] = None,
 ) -> Path:
+    """Return the checkout for ``repo_id``, cloning it if it is missing.
+
+    An existing checkout is reused as is, so callers that pass ``commit_sha``
+    must include the commit in ``repo_id``.
+    """
+    if commit_sha and not _COMMIT_SHA.fullmatch(commit_sha):
+        raise ValueError(f"Invalid commit_sha: {commit_sha!r}")
+
     root = Path(repos_dir or settings.KILO_REPOS_DIR)
     target = _repo_path(repo_id, root)
     root.mkdir(parents=True, exist_ok=True)
@@ -81,40 +130,48 @@ async def ensure_repo(
     if target.exists():
         if pr_number is not None:
             await _fetch_pr_head(target, pr_number)
+        extras = [sha for sha in fetch_shas if sha != commit_sha]
+        if extras:
+            await _fetch_extra_shas(target, extras, _git_env(clone_url, token))
         return target
 
-    command = ["git", "clone", "--depth", str(depth)]
-    if ref:
-        command.extend(["--branch", ref])
-    command.extend([clone_url, str(target)])
+    # Build in a hidden folder so nobody sees a half-finished checkout.
+    staging = root / f".staging-{uuid.uuid4().hex}"
+    env = _git_env(clone_url, token)
+    try:
+        clone = ["clone", "--depth", str(depth)]
+        if ref:
+            clone.extend(["--branch", ref])
+        await _git([*clone, clone_url, str(staging)], env)
 
-    env = os.environ.copy()
-    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+        if commit_sha:
+            repo_dir = ["-C", str(staging)]
+            await _git([*repo_dir, "fetch", "--depth", str(depth), "origin", commit_sha], env)
+            await _git([*repo_dir, "checkout", "--detach", commit_sha], env)
 
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await process.communicate()
+        limit = settings.KILO_MAX_REPO_SIZE_MB if max_size_mb is None else max_size_mb
+        if limit:
+            size_mb = await asyncio.to_thread(_dir_size_mb, staging)
+            if size_mb > limit:
+                raise RepoTooLargeError(
+                    f"Checkout {repo_id!r} is {size_mb:.1f} MB, over the {limit} MB limit"
+                )
 
-    if process.returncode != 0:
-        await asyncio.to_thread(shutil.rmtree, target, ignore_errors=True)
-        detail = stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip()
-        raise KiloError(f"git clone failed: {detail}")
-
-    limit = settings.KILO_MAX_REPO_SIZE_MB if max_size_mb is None else max_size_mb
-    if limit:
-        size_mb = await asyncio.to_thread(_dir_size_mb, target)
-        if size_mb > limit:
-            await asyncio.to_thread(shutil.rmtree, target, ignore_errors=True)
-            raise RepoTooLargeError(
-                f"Checkout {repo_id!r} is {size_mb:.1f} MB, over the {limit} MB limit"
-            )
+        try:
+            staging.rename(target)
+        except OSError:
+            # Another worker finished the same checkout first.
+            if not target.is_dir():
+                raise
+    finally:
+        await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
 
     if pr_number is not None:
         await _fetch_pr_head(target, pr_number)
+
+    extras = [sha for sha in fetch_shas if sha != commit_sha]
+    if extras:
+        await _fetch_extra_shas(target, extras, env)
 
     return target
 
@@ -266,6 +323,9 @@ class KiloClient:
         *,
         clone_url: Optional[str] = None,
         ref: Optional[str] = None,
+        commit_sha: Optional[str] = None,
+        token: Optional[str] = None,
+        fetch_shas: Sequence[str] = (),
         max_size_mb: Optional[int] = None,
         pr_number: Optional[int] = None,
         keep_repo: bool = False,
@@ -289,6 +349,9 @@ class KiloClient:
                 repo_id,
                 clone_url,
                 ref=ref,
+                commit_sha=commit_sha,
+                token=token,
+                fetch_shas=fetch_shas,
                 max_size_mb=max_size_mb,
                 pr_number=pr_number,
                 repos_dir=self.repos_dir,
@@ -466,7 +529,7 @@ class KiloClient:
         repo_id: str,
         question: str,
         *,
-        on_chunk: Optional[Callable[[str], None]] = None,
+        on_chunk: Optional[Callable[[str], Any]] = None,
         **kwargs,
     ) -> str:
         started = time.monotonic()
