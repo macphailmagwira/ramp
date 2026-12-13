@@ -1,6 +1,7 @@
 """Framework profile library for deterministic layer mapping."""
 from __future__ import annotations
 
+from src.features.framework.enums import Framework
 from src.features.framework.errors import (
     FrameworkError,
     MissingLayerSummaryError,
@@ -18,6 +19,7 @@ from src.features.framework.mapper import map_files_to_layers
 from src.features.framework.registry import all_profiles, detect, get, resolve
 
 __all__ = [
+    "Framework",
     "FrameworkError",
     "LAYERS",
     "LAYER_BY_ID",

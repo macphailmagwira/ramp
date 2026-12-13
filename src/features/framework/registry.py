@@ -17,10 +17,8 @@ _LOADED = False
 
 def register(profile: FrameworkProfile) -> FrameworkProfile:
     _PROFILES[profile.id] = profile
-    _ALIASES[profile.id.lower()] = profile.id
-    _ALIASES[profile.label.lower()] = profile.id
-    for alias in profile.aliases:
-        _ALIASES[alias.lower()] = profile.id
+    for name in (profile.id, profile.label, *profile.aliases):
+        _ALIASES[name.strip().upper()] = profile.id
     return profile
 
 
@@ -39,7 +37,7 @@ def all_profiles() -> list[FrameworkProfile]:
 
 def get(profile_id: str) -> FrameworkProfile:
     _ensure_loaded()
-    profile = _PROFILES.get(profile_id)
+    profile = _PROFILES.get(profile_id.strip().upper())
     if profile is None:
         raise UnsupportedFrameworkError(profile_id)
     return profile
@@ -50,7 +48,7 @@ def resolve(framework: str | None) -> FrameworkProfile:
     _ensure_loaded()
     if not framework:
         raise UnsupportedFrameworkError(framework)
-    profile_id = _ALIASES.get(framework.strip().lower())
+    profile_id = _ALIASES.get(str(framework).strip().upper())
     if profile_id is None:
         raise UnsupportedFrameworkError(framework)
     return _PROFILES[profile_id]

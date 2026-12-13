@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from src.features.framework.base import RuleBasedProfile
+from src.features.framework.enums import Framework
 from src.features.framework.rules import Rule
 
 RULES: tuple[Rule, ...] = (
@@ -45,7 +46,7 @@ RULES: tuple[Rule, ...] = (
 class SpringProfile(RuleBasedProfile):
     def __init__(self) -> None:
         super().__init__(
-            id="spring",
+            id=Framework.SPRING.value,
             label="Spring",
             aliases=("Java/Spring", "Spring Boot", "Java"),
             rules=RULES,

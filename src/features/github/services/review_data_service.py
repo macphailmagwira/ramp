@@ -4,6 +4,7 @@ import time
 import httpx
 
 from src.config.constants import API_MAIN_LOGGER_NAME_PREFIX, GITHUB_API_BASE
+from src.config.logging_config import payload_bytes
 from src.features.github.services.app_service import GitHubAppService
 
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.review.data")
@@ -78,6 +79,22 @@ class GitHubReviewDataService:
             pr_number,
             installation_id,
         )
+
+        async def _part(label: str, coro):
+            part_started = time.monotonic()
+            value = await coro
+            logger.debug(
+                "PR snapshot part | repo=%s/%s pr_number=%d part=%s count=%d bytes=%d elapsed_ms=%.1f",
+                owner,
+                repo,
+                pr_number,
+                label,
+                len(value),
+                payload_bytes(value),
+                (time.monotonic() - part_started) * 1000,
+            )
+            return value
+
         async with await self._client(installation_id) as client:
             pr_response = await client.get(pulls)
             if pr_response.status_code != 200:
@@ -93,16 +110,35 @@ class GitHubReviewDataService:
                     f"GitHub API returned {pr_response.status_code} for {pulls}"
                 )
             pr = pr_response.json()
-            files = await self._get_all(client, f"{pulls}/files")
-            inline_comments = await self._get_all(client, f"{pulls}/comments")
-            issue_comments = await self._get_all(client, f"{base}/issues/{pr_number}/comments")
-            reviews = await self._get_all(client, f"{pulls}/reviews")
-            commits = await self._get_all(client, f"{pulls}/commits")
+            logger.debug(
+                "PR snapshot part | repo=%s/%s pr_number=%d part=metadata bytes=%d elapsed_ms=%.1f",
+                owner,
+                repo,
+                pr_number,
+                payload_bytes(pr),
+                (time.monotonic() - started) * 1000,
+            )
+            files = await _part("files", self._get_all(client, f"{pulls}/files"))
+            inline_comments = await _part("inline_comments", self._get_all(client, f"{pulls}/comments"))
+            issue_comments = await _part(
+                "issue_comments", self._get_all(client, f"{base}/issues/{pr_number}/comments")
+            )
+            reviews = await _part("reviews", self._get_all(client, f"{pulls}/reviews"))
+            commits = await _part("commits", self._get_all(client, f"{pulls}/commits"))
             commit_diffs = []
+            logger.debug(
+                "PR snapshot commit diffs starting | repo=%s/%s pr_number=%d commits=%d limit=%d",
+                owner,
+                repo,
+                pr_number,
+                len(commits),
+                MAX_COMMIT_DIFFS,
+            )
             for commit in commits[:MAX_COMMIT_DIFFS]:
                 sha = commit.get("sha")
                 if not sha:
                     continue
+                commit_started = time.monotonic()
                 try:
                     response = await client.get(f"{base}/commits/{sha}")
                 except httpx.HTTPError as exc:
@@ -124,20 +160,26 @@ class GitHubReviewDataService:
                     )
                     continue
                 payload = response.json()
-                commit_diffs.append(
+                patches = [
                     {
-                        "sha": sha,
-                        "patches": [
-                            {
-                                "path": item.get("filename"),
-                                "status": item.get("status"),
-                                "additions": item.get("additions", 0),
-                                "deletions": item.get("deletions", 0),
-                                "patch": item.get("patch"),
-                            }
-                            for item in payload.get("files", [])
-                        ],
+                        "path": item.get("filename"),
+                        "status": item.get("status"),
+                        "additions": item.get("additions", 0),
+                        "deletions": item.get("deletions", 0),
+                        "patch": item.get("patch"),
                     }
+                    for item in payload.get("files", [])
+                ]
+                commit_diffs.append({"sha": sha, "patches": patches})
+                logger.debug(
+                    "PR snapshot commit diff | repo=%s/%s pr_number=%d sha=%s patches=%d bytes=%d elapsed_ms=%.1f",
+                    owner,
+                    repo,
+                    pr_number,
+                    sha,
+                    len(patches),
+                    payload_bytes(patches),
+                    (time.monotonic() - commit_started) * 1000,
                 )
             logger.debug(
                 "PR snapshot parts | repo=%s/%s pr_number=%d files=%d inline=%d issues=%d reviews=%d commits=%d",
@@ -163,7 +205,7 @@ class GitHubReviewDataService:
             "commit_diffs": commit_diffs,
         }
         logger.info(
-            "PR snapshot fetched | repo=%s/%s pr_number=%d files=%d comments=%d commits=%d commit_diffs=%d elapsed_ms=%.1f",
+            "PR snapshot fetched | repo=%s/%s pr_number=%d files=%d comments=%d commits=%d commit_diffs=%d bytes=%d elapsed_ms=%.1f",
             owner,
             repo,
             pr_number,
@@ -171,6 +213,7 @@ class GitHubReviewDataService:
             len(result["comments"]),
             len(result["commits"]),
             len(commit_diffs),
+            payload_bytes(result),
             (time.monotonic() - started) * 1000,
         )
         return result

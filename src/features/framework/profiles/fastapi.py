@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from src.features.framework.base import RuleBasedProfile
+from src.features.framework.enums import Framework
 from src.features.framework.rules import Rule
 
 RULES: tuple[Rule, ...] = (
@@ -59,7 +60,7 @@ RULES: tuple[Rule, ...] = (
 class FastAPIProfile(RuleBasedProfile):
     def __init__(self) -> None:
         super().__init__(
-            id="fastapi",
+            id=Framework.FASTAPI.value,
             label="FastAPI",
             aliases=("FastAPI", "Starlette"),
             rules=RULES,

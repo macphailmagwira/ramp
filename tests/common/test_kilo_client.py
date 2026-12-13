@@ -148,7 +148,7 @@ async def test_execution_failed_raises(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_permission_request_is_rejected(tmp_path):
+async def test_permission_updated_is_approved(tmp_path):
     (tmp_path / "repo-123").mkdir()
     events = [
         {
@@ -166,7 +166,29 @@ async def test_permission_request_is_rejected(tmp_path):
 
     await client.ask("repo-123", "q")
 
-    assert captured["permission_body"] == {"response": "reject"}
+    assert captured["permission_body"] == {"response": "approve"}
+
+
+@pytest.mark.asyncio
+async def test_permission_asked_is_approved(tmp_path):
+    (tmp_path / "repo-123").mkdir()
+    events = [
+        {
+            "type": "permission.asked",
+            "properties": {"sessionID": "ses_1", "id": "perm_1"},
+        },
+        {"type": "session.idle", "properties": {"sessionID": "ses_1"}},
+    ]
+    captured: dict = {}
+    client = KiloClient(
+        base_url="http://test",
+        repos_dir=tmp_path,
+        transport=_transport(events, captured),
+    )
+
+    await client.ask("repo-123", "q")
+
+    assert captured["permission_body"] == {"response": "approve"}
 
 
 @pytest.mark.asyncio

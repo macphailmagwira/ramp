@@ -2,25 +2,37 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.features.framework import UnsupportedFrameworkError
+from src.features.framework import Framework, UnsupportedFrameworkError
 from src.features.framework.registry import detect
 from src.features.github.services.scanner_service import RepoScannerService
 
 DETECT_FIXTURES = [
-    ("fastapi", ["src/main.py"], {"pyproject.toml": "fastapi = '^0.1'"}),
-    ("django", ["manage.py"], {"requirements.txt": "django==5.0"}),
-    ("flask", ["app.py"], {"requirements.txt": "flask==3.0"}),
+    (Framework.FASTAPI.value, ["src/main.py"], {"pyproject.toml": "fastapi = '^0.1'"}),
+    (Framework.DJANGO.value, ["manage.py"], {"requirements.txt": "django==5.0"}),
+    (Framework.FLASK.value, ["app.py"], {"requirements.txt": "flask==3.0"}),
     (
-        "nextjs",
+        Framework.NEXTJS.value,
         ["next.config.js", "app/page.tsx"],
         {"package.json": '{"dependencies": {"next": "14"}}'},
     ),
-    ("react", ["src/components/App.tsx"], {"package.json": '{"dependencies": {"react": "18"}}'}),
-    ("express", ["routes/users.js"], {"package.json": '{"dependencies": {"express": "4"}}'}),
-    ("nestjs", ["main.ts"], {"package.json": '{"dependencies": {"@nestjs/core": "10"}}'}),
-    ("go", ["go.mod", "internal/handlers/user.go"], {}),
-    ("spring", ["pom.xml", "src/main/java/com/app/UserController.java"], {}),
-    ("rails", ["Gemfile", "config/routes.rb"], {}),
+    (
+        Framework.REACT.value,
+        ["src/components/App.tsx"],
+        {"package.json": '{"dependencies": {"react": "18"}}'},
+    ),
+    (
+        Framework.EXPRESS.value,
+        ["routes/users.js"],
+        {"package.json": '{"dependencies": {"express": "4"}}'},
+    ),
+    (
+        Framework.NESTJS.value,
+        ["main.ts"],
+        {"package.json": '{"dependencies": {"@nestjs/core": "10"}}'},
+    ),
+    (Framework.GO.value, ["go.mod", "internal/handlers/user.go"], {}),
+    (Framework.SPRING.value, ["pom.xml", "src/main/java/com/app/UserController.java"], {}),
+    (Framework.RAILS.value, ["Gemfile", "config/routes.rb"], {}),
 ]
 
 

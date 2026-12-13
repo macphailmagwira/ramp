@@ -12,6 +12,7 @@ from typing import AsyncIterator, Callable, Optional
 import httpx
 
 from src.config import settings
+from src.config.logging_config import payload_bytes
 
 logger = logging.getLogger("api-main.common.kilo_client")
 
@@ -139,6 +140,7 @@ class KiloClient:
         self.username = username or settings.KILO_SERVER_USERNAME
         self.password = password if password is not None else settings.KILO_SERVER_PASSWORD
         self.timeout = timeout or settings.KILO_TIMEOUT_SECONDS
+        self.prompt_timeout = settings.KILO_PROMPT_TIMEOUT_SECONDS
         self.transport = transport
 
     def _new_client(self) -> httpx.AsyncClient:
@@ -175,6 +177,13 @@ class KiloClient:
         directory: Path,
         agent: Optional[str] = None,
     ) -> None:
+        started = time.monotonic()
+        logger.debug(
+            "Kilo prompt POST sending | session=%s question_chars=%d timeout_s=%d",
+            session_id,
+            len(question),
+            self.prompt_timeout,
+        )
         response = await client.post(
             f"/session/{session_id}/message",
             params=_directory_param(directory),
@@ -183,8 +192,15 @@ class KiloClient:
                 "variant": "none",
                 "parts": [{"type": "text", "text": question}],
             },
+            timeout=httpx.Timeout(self.prompt_timeout, connect=10.0),
         )
         response.raise_for_status()
+        logger.debug(
+            "Kilo prompt POST accepted | session=%s status=%d elapsed_ms=%.1f",
+            session_id,
+            response.status_code,
+            (time.monotonic() - started) * 1000,
+        )
 
     async def _reject_permission(
         self,
@@ -202,6 +218,22 @@ class KiloClient:
         except httpx.HTTPError:
             logger.warning("Failed to reject Kilo permission %s", permission_id)
 
+    async def _approve_permission(
+        self,
+        client: httpx.AsyncClient,
+        session_id: str,
+        permission_id: str,
+        directory: Path,
+    ) -> None:
+        try:
+            await client.post(
+                f"/session/{session_id}/permissions/{permission_id}",
+                params=_directory_param(directory),
+                json={"response": "approve"},
+            )
+        except httpx.HTTPError:
+            logger.warning("Failed to approve Kilo permission %s", permission_id)
+
     async def stream_answer(
         self,
         repo_id: str,
@@ -215,6 +247,16 @@ class KiloClient:
     ) -> AsyncIterator[str]:
         target = _repo_path(repo_id, self.repos_dir)
         created = clone_url is not None and not target.exists()
+        started = time.monotonic()
+        logger.debug(
+            "Kilo stream starting | repo=%s question_chars=%d question_bytes=%d clone=%s keep_repo=%s timeout_s=%d",
+            repo_id,
+            len(question),
+            payload_bytes(question),
+            created,
+            keep_repo,
+            self.timeout,
+        )
 
         if created and clone_url is not None:
             await ensure_repo(
@@ -230,15 +272,45 @@ class KiloClient:
         try:
             async with self._new_client() as client:
                 session_id = await self._create_session(client, target)
+                logger.debug(
+                    "Kilo session created | repo=%s session=%s elapsed_ms=%.1f",
+                    repo_id,
+                    session_id,
+                    (time.monotonic() - started) * 1000,
+                )
+                prompt_task: asyncio.Task | None = None
                 try:
+                    stream_started = time.monotonic()
+                    logger.debug(
+                        "Kilo event stream opening | repo=%s session=%s",
+                        repo_id,
+                        session_id,
+                    )
                     async with client.stream(
                         "GET",
                         "/event",
                         params=_directory_param(target),
                     ) as events:
-                        await self._send_prompt(client, session_id, question, target, agent)
+                        logger.debug(
+                            "Kilo event stream opened | repo=%s session=%s status=%d elapsed_ms=%.1f",
+                            repo_id,
+                            session_id,
+                            events.status_code,
+                            (time.monotonic() - stream_started) * 1000,
+                        )
+                        prompt_started = time.monotonic()
+                        logger.debug(
+                            "Kilo prompt POST dispatched | session=%s",
+                            session_id,
+                        )
+                        prompt_task = asyncio.create_task(
+                            self._send_prompt(client, session_id, question, target, agent)
+                        )
 
                         text_part_ids: set[str] = set()
+                        events_seen = 0
+                        chunks = 0
+                        chars = 0
 
                         async for line in events.aiter_lines():
                             if not line.startswith("data:"):
@@ -253,6 +325,14 @@ class KiloClient:
                                 continue
 
                             event_type = event.get("type")
+                            events_seen += 1
+                            logger.debug(
+                                "Kilo event received | repo=%s session=%s event=%d type=%s",
+                                repo_id,
+                                session_id,
+                                events_seen,
+                                event_type,
+                            )
                             if event_type == "message.part.updated":
                                 part = props.get("part") or {}
                                 if part.get("type") == "text" and part.get("id"):
@@ -263,21 +343,87 @@ class KiloClient:
                                     and props.get("partID") in text_part_ids
                                     and props.get("delta")
                                 ):
-                                    yield props["delta"]
+                                    delta = props["delta"]
+                                    chunks += 1
+                                    chars += len(delta)
+                                    yield delta
                             elif event_type == "session.idle":
+                                logger.debug(
+                                    "Kilo stream idle | repo=%s session=%s events=%d chunks=%d chars=%d elapsed_ms=%.1f",
+                                    repo_id,
+                                    session_id,
+                                    events_seen,
+                                    chunks,
+                                    chars,
+                                    (time.monotonic() - started) * 1000,
+                                )
                                 break
+                            elif event_type == "question.asked":
+                                logger.debug(
+                                    "Kilo question asked | repo=%s session=%s props=%s",
+                                    repo_id,
+                                    session_id,
+                                    json.dumps(props, default=str)[:2000],
+                                )
                             elif event_type == "session.error":
                                 error = props.get("error") or {}
                                 detail = (error.get("data") or {}).get("message") or error.get(
                                     "name"
                                 )
+                                logger.warning(
+                                    "Kilo stream error | repo=%s session=%s events=%d chars=%d elapsed_ms=%.1f detail=%s",
+                                    repo_id,
+                                    session_id,
+                                    events_seen,
+                                    chars,
+                                    (time.monotonic() - started) * 1000,
+                                    detail,
+                                )
                                 raise KiloError(f"Kilo execution failed: {detail}")
-                            elif event_type == "permission.updated":
+                            elif event_type in {"permission.updated", "permission.asked"}:
+                                logger.debug(
+                                    "Kilo permission event | repo=%s session=%s type=%s props=%s",
+                                    repo_id,
+                                    session_id,
+                                    event_type,
+                                    json.dumps(props, default=str)[:2000],
+                                )
                                 if props.get("id"):
-                                    await self._reject_permission(
+                                    await self._approve_permission(
                                         client, session_id, props["id"], target
                                     )
+
+                        if not prompt_task.done():
+                            logger.debug(
+                                "Kilo waiting for prompt POST | repo=%s session=%s elapsed_ms=%.1f",
+                                repo_id,
+                                session_id,
+                                (time.monotonic() - prompt_started) * 1000,
+                            )
+                        try:
+                            await prompt_task
+                        except Exception:
+                            logger.warning(
+                                "Kilo prompt POST failed | session=%s chunks=%d elapsed_ms=%.1f",
+                                session_id,
+                                chunks,
+                                (time.monotonic() - prompt_started) * 1000,
+                            )
+                            if not chunks:
+                                raise
+                        logger.debug(
+                            "Kilo prompt POST finished | repo=%s session=%s elapsed_ms=%.1f",
+                            repo_id,
+                            session_id,
+                            (time.monotonic() - prompt_started) * 1000,
+                        )
                 finally:
+                    if prompt_task is not None and not prompt_task.done():
+                        prompt_task.cancel()
+                        try:
+                            await prompt_task
+                        except asyncio.CancelledError:
+                            pass
                     try:
                         await client.delete(
                             f"/session/{session_id}", params=_directory_param(target)
@@ -296,14 +442,42 @@ class KiloClient:
         on_chunk: Optional[Callable[[str], None]] = None,
         **kwargs,
     ) -> str:
+        started = time.monotonic()
+        logger.debug(
+            "Kilo ask starting | repo=%s question_chars=%d question_bytes=%d timeout_s=%d agent=%s",
+            repo_id,
+            len(question),
+            payload_bytes(question),
+            self.timeout,
+            kwargs.get("agent") or self.agent,
+        )
         parts: list[str] = []
-        async for chunk in self.stream_answer(repo_id, question, **kwargs):
-            parts.append(chunk)
-            if on_chunk is not None:
-                result = on_chunk(chunk)
-                if inspect.isawaitable(result):
-                    await result
-        return "".join(parts)
+        try:
+            async for chunk in self.stream_answer(repo_id, question, **kwargs):
+                parts.append(chunk)
+                if on_chunk is not None:
+                    result = on_chunk(chunk)
+                    if inspect.isawaitable(result):
+                        await result
+        except Exception as exc:
+            logger.warning(
+                "Kilo ask failed | repo=%s chunks=%d elapsed_ms=%.1f error=%s",
+                repo_id,
+                len(parts),
+                (time.monotonic() - started) * 1000,
+                f"{type(exc).__name__}: {exc!r}",
+            )
+            raise
+        answer = "".join(parts)
+        logger.debug(
+            "Kilo ask done | repo=%s chunks=%d answer_chars=%d answer_bytes=%d elapsed_ms=%.1f",
+            repo_id,
+            len(parts),
+            len(answer),
+            payload_bytes(answer),
+            (time.monotonic() - started) * 1000,
+        )
+        return answer
 
 
 _default_client: Optional[KiloClient] = None

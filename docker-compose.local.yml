@@ -17,6 +17,8 @@ services:
     environment:
       # Inside the container, the postgres service is reachable as "db", not localhost
       - DATABASE_URL=postgresql+asyncpg://user:password@db:5432/dbname
+      - DEBUG=true
+      - LOG_LEVEL=DEBUG
     depends_on:
       db:
         condition: service_healthy
@@ -30,9 +32,10 @@ services:
       context: .
       dockerfile: workers/Dockerfile
     container_name: ramp-worker
-    command: celery -A src.core.celery_app:app worker --queues=s3-events,default,celery -l INFO
+    command: celery -A src.core.celery_app:app worker --queues=s3-events,default,celery -l DEBUG
     volumes:
       - ./src:/usr/src/app/src
+      - ./repos:/repos
     depends_on:
       api-main:
         condition: service_started
@@ -44,6 +47,8 @@ services:
       - .env
     environment:
       - DATABASE_URL=postgresql+asyncpg://user:password@db:5432/dbname
+      - DEBUG=true
+      - LOG_LEVEL=DEBUG
     networks:
       - ramp_network
 

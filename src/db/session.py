@@ -7,7 +7,7 @@ import src.db.base
 
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=settings.DEBUG,
+    echo=settings.SQL_ECHO,
     future=True,
     pool_pre_ping=False,      
     pool_recycle=90,         
@@ -30,7 +30,7 @@ def create_worker_session_factory():
     """
     worker_engine = create_async_engine(
         settings.DATABASE_URL,
-        echo=settings.DEBUG,
+        echo=settings.SQL_ECHO,
         future=True,
         pool_pre_ping=False,
         pool_recycle=90,
@@ -52,7 +52,7 @@ def create_worker_session_factory():
     """
     worker_engine = create_async_engine(
         settings.DATABASE_URL,
-        echo=settings.DEBUG,
+        echo=settings.SQL_ECHO,
         future=True,
         pool_pre_ping=False,
         pool_recycle=90,

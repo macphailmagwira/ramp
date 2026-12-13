@@ -12,6 +12,8 @@ class BaseConfig(BaseSettings):
     )
 
     ENVIRONMENT: Literal["DEVELOPMENT", "STAGING", "PRODUCTION"] = "DEVELOPMENT"
+    DEBUG: bool = False
+    SQL_ECHO: bool = False
 
     # Gunicorn workers
     WORKERS: int = 2
@@ -98,6 +100,7 @@ class BaseConfig(BaseSettings):
     KILO_SERVER_USERNAME: str = "kilo"
     KILO_SERVER_PASSWORD: Optional[str] = None
     KILO_TIMEOUT_SECONDS: int = 900
+    KILO_PROMPT_TIMEOUT_SECONDS: int = 900
     KILO_MAX_REPO_SIZE_MB: int = 200
 
     # -----------------------------

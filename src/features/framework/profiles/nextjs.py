@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from src.features.framework.base import RuleBasedProfile
+from src.features.framework.enums import Framework
 from src.features.framework.rules import Rule
 
 RULES: tuple[Rule, ...] = (
@@ -58,7 +59,7 @@ RULES: tuple[Rule, ...] = (
 class NextJsProfile(RuleBasedProfile):
     def __init__(self) -> None:
         super().__init__(
-            id="nextjs",
+            id=Framework.NEXTJS.value,
             label="Next.js",
             aliases=("Next.js", "NextJS"),
             rules=RULES,

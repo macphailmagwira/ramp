@@ -18,6 +18,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 from src.common.kilo_client import ask_repo
+from src.config.logging_config import payload_bytes
 from src.features.ai.bedrock import parse_json
 from src.features.framework import (
     LAYER_IDS,
@@ -312,17 +313,38 @@ async def _run_agent(
     last_error_type = "summary_generation_failed"
     missing_layers: list[str] = []
     for attempt in range(MAX_RETRIES):
+        logger.debug(
+            "%s call starting | repo=%s head_sha=%s attempt=%d prompt_chars=%d prompt_bytes=%d",
+            label,
+            repo_id,
+            head_sha,
+            attempt + 1,
+            len(prompt),
+            payload_bytes(prompt),
+        )
+        call_started = time.monotonic()
         try:
             raw = await ask_repo(repo_id, prompt, clone_url=clone_url, keep_repo=True)
-        except Exception as exc:
-            detail = f"{type(exc).__name__}: {exc!r}"
-            last_error = f"Kilo call failed: {detail}"
-            logger.warning(
-                "%s call failed | repo=%s head_sha=%s attempt=%d error=%s",
+            logger.debug(
+                "%s call succeeded | repo=%s head_sha=%s attempt=%d response_chars=%d response_bytes=%d elapsed_ms=%.1f",
                 label,
                 repo_id,
                 head_sha,
                 attempt + 1,
+                len(raw or ""),
+                payload_bytes(raw or ""),
+                (time.monotonic() - call_started) * 1000,
+            )
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc!r}"
+            last_error = f"Kilo call failed: {detail}"
+            logger.warning(
+                "%s call failed | repo=%s head_sha=%s attempt=%d elapsed_ms=%.1f error=%s",
+                label,
+                repo_id,
+                head_sha,
+                attempt + 1,
+                (time.monotonic() - call_started) * 1000,
                 detail,
             )
             if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
@@ -355,22 +377,33 @@ async def _run_agent(
                 exc,
             )
             try:
+                repair_started = time.monotonic()
                 repaired = await ask_repo(
                     repo_id,
                     _repair_prompt(raw or "", repair_shape),
                     clone_url=None,
                     keep_repo=True,
                 )
+                logger.debug(
+                    "%s repair succeeded | repo=%s head_sha=%s attempt=%d response_chars=%d elapsed_ms=%.1f",
+                    label,
+                    repo_id,
+                    head_sha,
+                    attempt + 1,
+                    len(repaired or ""),
+                    (time.monotonic() - repair_started) * 1000,
+                )
                 parsed = parse_json(repaired)
             except Exception as repair_exc:
                 detail = f"{type(repair_exc).__name__}: {repair_exc!r}"
                 last_error = f"{exc}; JSON repair failed: {detail}"
                 logger.warning(
-                    "%s JSON repair failed | repo=%s head_sha=%s attempt=%d error=%s",
+                    "%s JSON repair failed | repo=%s head_sha=%s attempt=%d elapsed_ms=%.1f error=%s",
                     label,
                     repo_id,
                     head_sha,
                     attempt + 1,
+                    (time.monotonic() - repair_started) * 1000,
                     detail,
                 )
                 if isinstance(repair_exc, (TimeoutError, httpx.TimeoutException)):
@@ -465,6 +498,15 @@ async def generate_summaries(
     files = snapshot.get("files") or []
     known_paths = {f.get("path") for f in files if f.get("path")}
     known_shas = {c.get("sha") for c in (snapshot.get("commits") or []) if c.get("sha")}
+    logger.debug(
+        "PR summary input | repo=%s head_sha=%s files=%d commits=%d patches=%d bytes=%d",
+        repo_id,
+        head_sha,
+        len(files),
+        len(known_shas),
+        sum(len(d.get("patches") or []) for d in snapshot.get("commit_diffs") or []),
+        payload_bytes(snapshot),
+    )
     if not known_paths:
         logger.error(
             "PR summary skipped | repo=%s head_sha=%s reason=no-files", repo_id, head_sha
@@ -476,8 +518,18 @@ async def generate_summaries(
         }
 
     try:
+        mapping_started = time.monotonic()
         profile = resolve(framework)
         layer_of = map_files_to_layers(profile, sorted(known_paths))
+        logger.debug(
+            "PR summary mapped | repo=%s head_sha=%s framework=%s files=%d layers=%d elapsed_ms=%.1f",
+            repo_id,
+            head_sha,
+            profile.id,
+            len(known_paths),
+            len(layer_of),
+            (time.monotonic() - mapping_started) * 1000,
+        )
     except UnsupportedFrameworkError as exc:
         logger.error(
             "PR summary mapping failed | repo=%s head_sha=%s framework=%s error=%s",
@@ -526,6 +578,7 @@ async def generate_summaries(
     )
 
     try:
+        overview_started = time.monotonic()
         overview = await _run_agent(
             repo_id,
             head_sha=head_sha,
@@ -537,9 +590,19 @@ async def generate_summaries(
             validate=lambda data: _validate_overview(data, known_shas, required_layers),
             repair_shape=_OVERVIEW_SHAPE,
         )
+        logger.debug(
+            "PR overview stage done | repo=%s head_sha=%s commits=%d layers=%d bytes=%d elapsed_ms=%.1f",
+            repo_id,
+            head_sha,
+            len(overview.commits),
+            len(overview.layer_summaries),
+            payload_bytes(overview.model_dump()),
+            (time.monotonic() - overview_started) * 1000,
+        )
 
         file_summaries: dict[str, FileSummarySchema] = {}
         for index, batch in enumerate(batches):
+            batch_started = time.monotonic()
             batch_summaries = await _run_agent(
                 repo_id,
                 head_sha=head_sha,
@@ -552,6 +615,17 @@ async def generate_summaries(
                 repair_shape=_FILES_SHAPE,
             )
             file_summaries.update(batch_summaries)
+            logger.debug(
+                "PR file batch done | repo=%s head_sha=%s batch=%d/%d files=%d summaries=%d bytes=%d elapsed_ms=%.1f",
+                repo_id,
+                head_sha,
+                index + 1,
+                len(batches),
+                len(batch),
+                len(batch_summaries),
+                payload_bytes({k: v.model_dump() for k, v in batch_summaries.items()}),
+                (time.monotonic() - batch_started) * 1000,
+            )
     except SummaryTimeout as exc:
         logger.error(
             "PR summary timed out | repo=%s head_sha=%s elapsed_ms=%.1f error=%s",
@@ -593,16 +667,7 @@ async def generate_summaries(
         file_summaries=file_summaries,
     )
     layers = _build_layers(reply, layer_of)
-    logger.info(
-        "PR summary validated | repo=%s head_sha=%s batches=%d layers=%d commits=%d elapsed_ms=%.1f",
-        repo_id,
-        head_sha,
-        len(batches),
-        len(layers),
-        len(reply.commits),
-        (time.monotonic() - started) * 1000,
-    )
-    return {
+    result = {
         "status": "ready",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "framework": profile.id,
@@ -610,3 +675,14 @@ async def generate_summaries(
         "commits": [item.model_dump() for item in reply.commits],
         "layers": layers,
     }
+    logger.info(
+        "PR summary validated | repo=%s head_sha=%s batches=%d layers=%d commits=%d bytes=%d elapsed_ms=%.1f",
+        repo_id,
+        head_sha,
+        len(batches),
+        len(layers),
+        len(reply.commits),
+        payload_bytes(result),
+        (time.monotonic() - started) * 1000,
+    )
+    return result

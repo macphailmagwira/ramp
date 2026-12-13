@@ -1,4 +1,5 @@
 # logging_config.py
+import json
 import logging
 import os
 
@@ -24,6 +25,8 @@ def configure_logging():
     """
     # Base level from environment mapping
     log_level = ENV_LEVEL_MAP.get(ENV, "INFO")
+    if settings.DEBUG:
+        log_level = "DEBUG"
 
     # Environment variable override – useful for temporary debug runs
     env_override = os.getenv("LOG_LEVEL")
@@ -47,3 +50,14 @@ def configure_logging():
     logging.getLogger("uvicorn.access").setLevel("WARNING")
     logging.getLogger("uvicorn.error").setLevel("INFO")
     logging.getLogger("httpx").setLevel("WARNING")
+    logging.getLogger("httpcore").setLevel("WARNING")
+    logging.getLogger("sqlalchemy.engine").setLevel("WARNING")
+    logging.getLogger("sqlalchemy.pool").setLevel("WARNING")
+
+
+def payload_bytes(value: object) -> int:
+    """Approximate serialized size of a log payload, in bytes."""
+    try:
+        return len(json.dumps(value, default=str).encode("utf-8"))
+    except (TypeError, ValueError):
+        return -1

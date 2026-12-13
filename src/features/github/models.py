@@ -171,7 +171,6 @@ class PullRequestReviewCommit(BaseDbModelMixin, Base):
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
     commit_sequence: Mapped[int] = mapped_column(Integer, default=1)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
-    findings: Mapped[list] = mapped_column(JSONB, default=list)
     pr_meta: Mapped[dict] = mapped_column(JSONB, default=dict)
     files: Mapped[list] = mapped_column(JSONB, default=list)
     comments: Mapped[list] = mapped_column(JSONB, default=list)

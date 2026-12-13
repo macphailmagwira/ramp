@@ -6,6 +6,7 @@ import uuid
 from sqlalchemy import select
 
 from src.config.constants import API_MAIN_LOGGER_NAME_PREFIX
+from src.config.logging_config import payload_bytes
 from src.core.celery_app import app
 from src.db.session import create_worker_session_factory
 from src.features.github.models import (
@@ -22,7 +23,6 @@ from src.features.github.services.summary_service import generate_summaries
 
 logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.scanner.tasks")
 review_logger = logging.getLogger(f"{API_MAIN_LOGGER_NAME_PREFIX}.review.tasks")
-review_logger.setLevel(logging.INFO)
 
 _MAPPING_ERROR_TYPES = {"unsupported_framework", "unmapped_path", "missing_layer_summary"}
 
@@ -215,6 +215,13 @@ def review_pr_task(self, review_id: str):
                     pull_request.pr_number,
                     installation.installation_id,
                 )
+                review_logger.debug(
+                    "PR review context stage done | review=%s stage=load-context repo_id=%s framework=%s elapsed_ms=%.1f",
+                    review_id,
+                    repo.id,
+                    repo.framework,
+                    (time.monotonic() - started) * 1000,
+                )
 
                 stage = "fetch-snapshot"
                 snapshot_started = time.monotonic()
@@ -232,12 +239,26 @@ def review_pr_task(self, review_id: str):
                     len(snapshot.get("commits") or []),
                     (time.monotonic() - snapshot_started) * 1000,
                 )
+                review_logger.debug(
+                    "PR review snapshot stage done | review=%s stage=fetch-snapshot bytes=%d patches=%d elapsed_ms=%.1f",
+                    review_id,
+                    payload_bytes(snapshot),
+                    sum(len(d.get("patches") or []) for d in snapshot.get("commit_diffs") or []),
+                    (time.monotonic() - snapshot_started) * 1000,
+                )
 
                 stage = "store-snapshot"
                 review.pr_meta = snapshot["pr_meta"]
                 review.files = snapshot["files"]
                 review.comments = snapshot["comments"]
                 review.commits = snapshot["commits"]
+                review_logger.debug(
+                    "PR review store stage done | review=%s stage=store-snapshot files=%d comments=%d commits=%d",
+                    review_id,
+                    len(review.files),
+                    len(review.comments),
+                    len(review.commits),
+                )
 
                 stage = "generate-summaries"
                 existing = review.summaries or {}
@@ -246,6 +267,11 @@ def review_pr_task(self, review_id: str):
                         "PR summaries reused | review=%s generated_at=%s",
                         review_id,
                         existing.get("generated_at"),
+                    )
+                    review_logger.debug(
+                        "PR review summaries stage skipped | review=%s stage=generate-summaries reason=ready result_bytes=%d",
+                        review_id,
+                        payload_bytes(existing),
                     )
                 else:
                     review_logger.info(
@@ -256,6 +282,12 @@ def review_pr_task(self, review_id: str):
                     review.summaries = {"status": "pending"}
                     await db.commit()
                     summary_started = time.monotonic()
+                    review_logger.debug(
+                        "PR review summaries stage starting | review=%s stage=generate-summaries input_bytes=%d files=%d",
+                        review_id,
+                        payload_bytes(snapshot),
+                        len(snapshot.get("files") or []),
+                    )
                     result = await generate_summaries(
                         snapshot,
                         repo_id=str(repo.id),
@@ -265,6 +297,14 @@ def review_pr_task(self, review_id: str):
                     )
                     review.summaries = result
                     elapsed_ms = (time.monotonic() - summary_started) * 1000
+                    review_logger.debug(
+                        "PR review summaries stage done | review=%s stage=generate-summaries status=%s error_type=%s result_bytes=%d elapsed_ms=%.1f",
+                        review_id,
+                        result.get("status"),
+                        result.get("error_type"),
+                        payload_bytes(result),
+                        elapsed_ms,
+                    )
                     if result.get("status") == "ready":
                         review_logger.info(
                             "PR summaries ready | review=%s layers=%d commits=%d elapsed_ms=%.1f",
@@ -293,12 +333,23 @@ def review_pr_task(self, review_id: str):
                         )
 
                 stage = "append-inbox"
+                inbox_started = time.monotonic()
                 await ReviewInboxService().append_ready(db, pull_request, repo, review)
+                review_logger.debug(
+                    "PR review inbox stage done | review=%s stage=append-inbox elapsed_ms=%.1f",
+                    review_id,
+                    (time.monotonic() - inbox_started) * 1000,
+                )
 
                 review.status = "ready"
             except Exception as exc:
                 review.status = "failed"
-                review.summaries = {"status": "failed", "error": f"pipeline stage '{stage}': {exc}"}
+                failure = dict(review.summaries or {})
+                failure.setdefault("status", "failed")
+                if not failure.get("error"):
+                    failure["error"] = f"pipeline stage '{stage}': {exc}"
+                failure["stage"] = stage
+                review.summaries = failure
                 await db.commit()
                 review_logger.exception(
                     "PR review failed | review=%s stage=%s attempt=%d elapsed_ms=%.1f error=%s",
@@ -315,6 +366,13 @@ def review_pr_task(self, review_id: str):
                 review_id,
                 review.status,
                 (review.summaries or {}).get("status"),
+                (time.monotonic() - started) * 1000,
+            )
+            review_logger.debug(
+                "PR review pipeline done | review=%s status=%s summaries_bytes=%d elapsed_ms=%.1f",
+                review_id,
+                review.status,
+                payload_bytes(review.summaries or {}),
                 (time.monotonic() - started) * 1000,
             )
 

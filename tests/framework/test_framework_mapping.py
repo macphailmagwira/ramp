@@ -1,6 +1,7 @@
 import pytest
 
 from src.features.framework import (
+    Framework,
     UnmappedPathError,
     UnsupportedFrameworkError,
     map_files_to_layers,
@@ -102,7 +103,7 @@ def test_profiles_map_every_fixture(framework, fixtures):
 
 
 def test_every_registered_profile_is_covered_by_fixtures():
-    assert {profile.id for profile in all_profiles()} == set(FIXTURES)
+    assert {profile.id for profile in all_profiles()} == {key.upper() for key in FIXTURES}
 
 
 def test_common_rules_cover_repo_root_and_generic_layout():
@@ -145,7 +146,7 @@ def test_unknown_framework_raises():
 
 def test_detect_returns_profile():
     profile = detect(["go.mod", "internal/handlers/user.go"])
-    assert profile.id == "go"
+    assert profile.id == Framework.GO.value
 
 
 def test_detect_unknown_raises():

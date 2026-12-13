@@ -38,6 +38,7 @@ from src.features.github.schema import (
     PullRequestCommitSchema,
     PullRequestRetrieveSchema,
     PullRequestReviewDetailSchema,
+    ReviewFailureSchema,
     ScanStatusResponseSchema,
 )
 from src.features.github.services.app_service import GitHubAppService
@@ -58,6 +59,22 @@ from src.middleware.user_context import get_current_user
 logger = logging.getLogger("github.router")
 
 github_router = APIRouter(prefix="/github", tags=["github"])
+
+
+def _review_failure(summaries: dict | None) -> ReviewFailureSchema | None:
+    if not isinstance(summaries, dict):
+        return None
+    detail = summaries.get("error") or summaries.get("message")
+    if not (detail or summaries.get("error_type")):
+        return None
+    return ReviewFailureSchema(
+        error_type=summaries.get("error_type"),
+        message=str(detail or ""),
+        stage=summaries.get("stage"),
+        framework=summaries.get("framework"),
+        paths=summaries.get("paths") or [],
+        missing_layers=summaries.get("missing_layers") or [],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -418,8 +435,8 @@ async def list_pull_request_reviews(
                 title=pull_request.title,
                 author=pull_request.author,
                 status=latest.status,
+                failure=_review_failure(latest.summaries),
                 pr_state=pull_request.pr_state,
-                findings_count=len(latest.findings or []),
                 commit_count=len(commits),
                 commits=[
                     PullRequestCommitSchema(
@@ -514,11 +531,11 @@ async def get_pull_request_review(
         head_sha=review.head_sha,
         commit_sequence=review.commit_sequence,
         status=review.status,
+        failure=_review_failure(review.summaries),
         pr_state=pull_request.pr_state,
         title=pull_request.title,
         author=pull_request.author,
         summary=review.summary,
-        findings=review.findings or [],
         pr_meta=review.pr_meta or {},
         files=review.files or [],
         comments=review.comments or [],
@@ -528,6 +545,44 @@ async def get_pull_request_review(
         created_at=review.created_at,
         updated_at=review.updated_at,
     )
+
+
+@github_router.post(
+    "/reviews/{review_id}/redo",
+    operation_id="redoPullRequestReview",
+    summary="Re-run the review for a pull request commit",
+)
+async def redo_pull_request_review(
+    review_id: uuid.UUID,
+    current_user=Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    logger.info("PR review redo requested | review=%s user=%s", review_id, current_user.id)
+    review = (
+        await db.execute(
+            select(PullRequestReviewCommit)
+            .join(PullRequest, PullRequestReviewCommit.pr_id == PullRequest.id)
+            .join(ConnectedRepository, PullRequest.connected_repo_id == ConnectedRepository.id)
+            .where(
+                PullRequestReviewCommit.id == review_id,
+                ConnectedRepository.account_id == current_user.account_id,
+            )
+        )
+    ).scalars().first()
+    if review is None:
+        raise HTTPException(status_code=404, detail="Review not found.")
+    if review.status in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="Review is already in progress.")
+    pull_request = await db.get(PullRequest, review.pr_id)
+    if pull_request is None or pull_request.pr_state not in {"open", "ready_for_review"}:
+        raise HTTPException(status_code=409, detail="Only open pull requests can be redone.")
+
+    review.status = "queued"
+    review.summaries = {}
+    await db.commit()
+    review_pr_task.delay(str(review.id))
+    logger.info("PR review redo queued | review=%s", review_id)
+    return {"ok": True}
 
 
 @github_router.get(

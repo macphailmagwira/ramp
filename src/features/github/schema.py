@@ -100,6 +100,15 @@ class ConnectedRepositoryRetrieveSchema(BaseModel):
         return v
 
 
+class ReviewFailureSchema(BaseModel):
+    error_type: Optional[str] = None
+    message: Optional[str] = None
+    stage: Optional[str] = None
+    framework: Optional[str] = None
+    paths: List[str] = Field(default_factory=list)
+    missing_layers: List[str] = Field(default_factory=list)
+
+
 class PullRequestCommitSchema(BaseModel):
     id: uuid.UUID
     head_sha: str
@@ -121,8 +130,8 @@ class PullRequestRetrieveSchema(BaseModel):
     author: str | None = None
     status: str
     pr_state: str
-    findings_count: int = 0
     commit_count: int = 0
+    failure: Optional[ReviewFailureSchema] = None
     commits: List[PullRequestCommitSchema] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
@@ -143,12 +152,12 @@ class PullRequestReviewDetailSchema(BaseModel):
     title: str | None = None
     author: str | None = None
     summary: str | None = None
-    findings: List[Any] = Field(default_factory=list)
     pr_meta: dict[str, Any] = Field(default_factory=dict)
     files: List[Any] = Field(default_factory=list)
     comments: List[Any] = Field(default_factory=list)
     commits: List[Any] = Field(default_factory=list)
     summaries: dict[str, Any] = Field(default_factory=dict)
+    failure: Optional[ReviewFailureSchema] = None
     checks: List[Any] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
