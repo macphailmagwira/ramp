@@ -45,11 +45,31 @@ def _directory_param(directory: Path) -> dict[str, str]:
     return {"directory": str(directory)}
 
 
+async def _fetch_pr_head(path: Path, pr_number: int) -> None:
+    refspec = f"refs/pull/{pr_number}/head:refs/pr/{pr_number}"
+    process = await asyncio.create_subprocess_exec(
+        "git",
+        "fetch",
+        "--depth",
+        "1",
+        "origin",
+        refspec,
+        cwd=path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    if process.returncode != 0:
+        detail = stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip()
+        raise KiloError(f"git fetch PR head failed: {detail}")
+
+
 async def ensure_repo(
     repo_id: str,
     clone_url: str,
     *,
     ref: Optional[str] = None,
+    pr_number: Optional[int] = None,
     depth: int = 1,
     max_size_mb: Optional[int] = None,
     repos_dir: Optional[Path] = None,
@@ -59,6 +79,8 @@ async def ensure_repo(
     root.mkdir(parents=True, exist_ok=True)
 
     if target.exists():
+        if pr_number is not None:
+            await _fetch_pr_head(target, pr_number)
         return target
 
     command = ["git", "clone", "--depth", str(depth)]
@@ -90,6 +112,9 @@ async def ensure_repo(
             raise RepoTooLargeError(
                 f"Checkout {repo_id!r} is {size_mb:.1f} MB, over the {limit} MB limit"
             )
+
+    if pr_number is not None:
+        await _fetch_pr_head(target, pr_number)
 
     return target
 
@@ -242,6 +267,7 @@ class KiloClient:
         clone_url: Optional[str] = None,
         ref: Optional[str] = None,
         max_size_mb: Optional[int] = None,
+        pr_number: Optional[int] = None,
         keep_repo: bool = False,
         agent: Optional[str] = None,
     ) -> AsyncIterator[str]:
@@ -264,6 +290,7 @@ class KiloClient:
                 clone_url,
                 ref=ref,
                 max_size_mb=max_size_mb,
+                pr_number=pr_number,
                 repos_dir=self.repos_dir,
             )
         elif not target.is_dir():

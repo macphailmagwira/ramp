@@ -37,7 +37,9 @@ MAX_RETRIES = 3
 FILE_BATCH_SIZE = 10
 
 SYSTEM_PROMPT = """You are a senior software engineer summarizing a GitHub pull request.
-The repository is checked out in your working directory: use it as the source of truth.
+The repository is checked out in your working directory: use it as the source of truth
+for the default-branch state. The PR head commit is available in git history; use
+`git show <sha>:<path>` to read the changed version of a file.
 Inspect the requested files and the code around them (imports, callers, tests, config).
 Never invent files or commits.
 Return ONLY valid JSON with the exact keys requested, no markdown and no commentary."""
@@ -152,8 +154,10 @@ Summarize this pull request at the PR, commit and layer level.
 
 PR head SHA: {head_sha}
 
-The repository is checked out in your working directory. Read the changed files
-listed below before writing. Do not guess.
+The working tree is the default branch (the BEFORE state). The PR head commit
+is fetched into git; read the changed version of any file with:
+  git show {head_sha}:<path>
+Read both versions before writing. Do not guess.
 
 Changed files (paths and stats):
 {file_lines or '(none)'}
@@ -205,8 +209,9 @@ Summarize this batch of changed files (batch {part} of {total}).
 
 PR head SHA: {head_sha}
 
-The repository is checked out in your working directory. Open each file below
-and the code around it before writing. Do not guess.
+The working tree is the default branch (the BEFORE state). Read the changed
+version of each file with git show {head_sha}:<path>. Compare it with the
+working tree before writing. Do not guess.
 
 Batch files:
 {file_lines}
@@ -302,6 +307,7 @@ async def _run_agent(
     *,
     head_sha: str,
     clone_url: str | None,
+    pr_number: int | None,
     label: str,
     build_prompt: Callable[[str], str],
     validate: Callable[[Any], Any],
@@ -324,7 +330,13 @@ async def _run_agent(
         )
         call_started = time.monotonic()
         try:
-            raw = await ask_repo(repo_id, prompt, clone_url=clone_url, keep_repo=True)
+            raw = await ask_repo(
+                repo_id,
+                prompt,
+                clone_url=clone_url,
+                pr_number=pr_number,
+                keep_repo=True,
+            )
             logger.debug(
                 "%s call succeeded | repo=%s head_sha=%s attempt=%d response_chars=%d response_bytes=%d elapsed_ms=%.1f",
                 label,
@@ -382,6 +394,7 @@ async def _run_agent(
                     repo_id,
                     _repair_prompt(raw or "", repair_shape),
                     clone_url=None,
+                    pr_number=pr_number,
                     keep_repo=True,
                 )
                 logger.debug(
@@ -489,6 +502,7 @@ async def generate_summaries(
     clone_url: str | None,
     head_sha: str,
     framework: str | None,
+    pr_number: int | None = None,
 ) -> dict:
     """Produce a validated, high-level summaries dict.
 
@@ -583,6 +597,7 @@ async def generate_summaries(
             repo_id,
             head_sha=head_sha,
             clone_url=clone_url,
+            pr_number=pr_number,
             label="PR overview",
             build_prompt=lambda correction: _build_overview_prompt(
                 snapshot, layer_of, head_sha, correction
@@ -607,6 +622,7 @@ async def generate_summaries(
                 repo_id,
                 head_sha=head_sha,
                 clone_url=None,
+                pr_number=pr_number,
                 label=f"file batch {index + 1}/{len(batches)}",
                 build_prompt=lambda correction, batch=batch, index=index: _build_file_prompt(
                     snapshot, batch, head_sha, index + 1, len(batches), correction

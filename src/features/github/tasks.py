@@ -294,6 +294,7 @@ def review_pr_task(self, review_id: str):
                         clone_url=repo.clone_url,
                         head_sha=review.head_sha,
                         framework=repo.framework,
+                        pr_number=pull_request.pr_number,
                     )
                     review.summaries = result
                     elapsed_ms = (time.monotonic() - summary_started) * 1000
