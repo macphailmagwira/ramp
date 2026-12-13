@@ -254,6 +254,7 @@ def review_pr_task(self, review_id: str):
                 review.files = snapshot["files"]
                 review.comments = snapshot["comments"]
                 review.commits = snapshot["commits"]
+                review.commit_diffs = snapshot["commit_diffs"]
                 review_logger.debug(
                     "PR review store stage done | review=%s stage=store-snapshot files=%d comments=%d commits=%d",
                     review_id,

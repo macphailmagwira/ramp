@@ -57,6 +57,8 @@ COMMIT = {
         "message": "fix",
         "author": {"name": "alice", "date": "2026-01-01T00:00:00Z"},
     },
+    "files": [{"filename": "src/main.py"}, {"filename": "src/other.py"}],
+    "stats": {"additions": 5, "deletions": 2, "total": 7},
     "html_url": "https://github.com/acme/app/commit/abc",
 }
 CHECK = {
@@ -123,6 +125,12 @@ async def test_fetch_snapshot_maps_github_payloads(monkeypatch):
     }
     assert len(snapshot["comments"]) == 3
     assert snapshot["commits"][0]["sha"] == "abc"
+    assert snapshot["commits"][0]["file_count"] == 2
+    assert snapshot["commits"][0]["stats"] == {
+        "additions": 5,
+        "deletions": 2,
+        "total": 7,
+    }
     assert snapshot["commit_diffs"][0]["sha"] == "abc"
     assert snapshot["commit_diffs"][0]["patches"][0]["patch"] == FILE["patch"]
 
@@ -153,6 +161,13 @@ async def test_get_all_follows_pagination(monkeypatch):
         items = await service._get_all(client, "https://api.github.com/test")
 
     assert len(items) == 101
+
+
+def test_map_commit_defaults_when_files_and_stats_missing():
+    result = GitHubReviewDataService._map_commit({"sha": "abc"})
+
+    assert result["file_count"] == 0
+    assert result["stats"] == {}
 
 
 @pytest.mark.asyncio

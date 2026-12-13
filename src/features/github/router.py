@@ -540,6 +540,7 @@ async def get_pull_request_review(
         files=review.files or [],
         comments=review.comments or [],
         commits=review.commits or [],
+        commit_diffs=review.commit_diffs or [],
         summaries=review.summaries or {},
         checks=checks,
         created_at=review.created_at,

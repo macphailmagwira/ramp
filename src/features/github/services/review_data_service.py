@@ -353,5 +353,7 @@ class GitHubReviewDataService:
             "author": author.get("name"),
             "author_login": (item.get("author") or {}).get("login"),
             "date": author.get("date"),
+            "file_count": len(item.get("files") or []),
+            "stats": item.get("stats") or {},
             "html_url": item.get("html_url"),
         }

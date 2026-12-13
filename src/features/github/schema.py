@@ -156,6 +156,7 @@ class PullRequestReviewDetailSchema(BaseModel):
     files: List[Any] = Field(default_factory=list)
     comments: List[Any] = Field(default_factory=list)
     commits: List[Any] = Field(default_factory=list)
+    commit_diffs: List[Any] = Field(default_factory=list)
     summaries: dict[str, Any] = Field(default_factory=dict)
     failure: Optional[ReviewFailureSchema] = None
     checks: List[Any] = Field(default_factory=list)
