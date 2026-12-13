@@ -54,6 +54,10 @@ def _transport(events: list[dict], captured: dict | None = None) -> httpx.MockTr
             if captured is not None:
                 captured["permission_body"] = json.loads(request.content)
             return httpx.Response(200, json={"ok": True})
+        if path == "/question/que_1/reply" and request.method == "POST":
+            if captured is not None:
+                captured["question_body"] = json.loads(request.content)
+            return httpx.Response(200, json=True)
         if path == "/session/ses_1" and request.method == "DELETE":
             return httpx.Response(200, json=True)
         raise AssertionError(f"Unexpected request: {request.method} {path}")
@@ -189,6 +193,41 @@ async def test_permission_asked_is_approved(tmp_path):
     await client.ask("repo-123", "q")
 
     assert captured["permission_body"] == {"response": "approve"}
+
+
+@pytest.mark.asyncio
+async def test_question_asked_gets_a_reminder_reply(tmp_path):
+    (tmp_path / "repo-123").mkdir()
+    events = [
+        {
+            "type": "question.asked",
+            "properties": {
+                "sessionID": "ses_1",
+                "id": "que_1",
+                "questions": [
+                    {
+                        "question": "Please provide the summary.",
+                        "header": "Summary",
+                        "options": [{"label": "Generate Summary", "description": "do it"}],
+                    }
+                ],
+            },
+        },
+        {"type": "session.idle", "properties": {"sessionID": "ses_1"}},
+    ]
+    captured: dict = {}
+    client = KiloClient(
+        base_url="http://test",
+        repos_dir=tmp_path,
+        transport=_transport(events, captured),
+    )
+
+    await client.ask("repo-123", "q")
+
+    answer = captured["question_body"]["answers"][0][0]
+    assert "Do not ask me questions" in answer
+    assert "git show <sha>:<path>" in answer
+    assert "beautiful Markdown" in answer
 
 
 @pytest.mark.asyncio

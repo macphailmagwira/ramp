@@ -21,6 +21,14 @@ logger = logging.getLogger("api-main.common.kilo_client")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 _COMMIT_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 
+_QUESTION_REMINDER = (
+    "Other: Do not ask me questions. Your job is to write the summary from the code. "
+    "You have read access to the checkout at the BEFORE state, the AFTER version via "
+    "`git show <sha>:<path>`, and the list of changed files in the prompt. "
+    "Make the decision yourself and return beautiful Markdown — simple yet detailed "
+    "and easy to understand."
+)
+
 
 class KiloError(Exception):
     """Raised when the Kilo service or repo setup fails."""
@@ -316,6 +324,21 @@ class KiloClient:
         except httpx.HTTPError:
             logger.warning("Failed to approve Kilo permission %s", permission_id)
 
+    async def _answer_question(
+        self,
+        client: httpx.AsyncClient,
+        question_id: str,
+        directory: Path,
+    ) -> None:
+        try:
+            await client.post(
+                f"/question/{question_id}/reply",
+                params=_directory_param(directory),
+                json={"answers": [[_QUESTION_REMINDER]]},
+            )
+        except httpx.HTTPError:
+            logger.warning("Failed to answer Kilo question %s", question_id)
+
     async def stream_answer(
         self,
         repo_id: str,
@@ -449,12 +472,18 @@ class KiloClient:
                                 )
                                 break
                             elif event_type == "question.asked":
+                                question_id = props.get("id")
                                 logger.debug(
-                                    "Kilo question asked | repo=%s session=%s props=%s",
+                                    "Kilo question asked | repo=%s session=%s id=%s props=%s",
                                     repo_id,
                                     session_id,
+                                    question_id,
                                     json.dumps(props, default=str)[:2000],
                                 )
+                                if isinstance(question_id, str) and question_id:
+                                    await self._answer_question(
+                                        client, question_id, target
+                                    )
                             elif event_type == "session.error":
                                 error = props.get("error") or {}
                                 detail = (error.get("data") or {}).get("message") or error.get(

@@ -1,10 +1,11 @@
-import json
-
 import httpx
 import pytest
 
 from src.features.github.services import summary_service
 from src.features.github.services.summary_service import generate_summaries
+
+COMMIT_MD = "## Changes\n\n- Updated the token expiry."
+PR_MD = "## Overview\n\n- Fixed token expiry across the repo."
 
 SNAPSHOT = {
     "pr_meta": {"body": "fix auth expiry"},
@@ -32,23 +33,19 @@ SNAPSHOT = {
 
 
 def _fake_ask_repo(calls=None, commit_reply=None, pr_reply=None):
-    commit_reply = commit_reply or {"summary": "Changed token expiry."}
-    pr_reply = pr_reply or {"pr": "Fixes token expiry across the repo."}
+    commit_reply = commit_reply or COMMIT_MD
+    pr_reply = pr_reply or PR_MD
 
     async def fake(repo_id, question, **kwargs):
         if calls is not None:
             calls.append({"question": question, **kwargs})
-        if "Convert the response below" in question:
-            return json.dumps(pr_reply if "whole pull request" in question else commit_reply)
-        if "whole pull request" in question:
-            return json.dumps(pr_reply)
-        return json.dumps(commit_reply)
+        return pr_reply if "whole pull request" in question else commit_reply
 
     return fake
 
 
 @pytest.mark.asyncio
-async def test_generate_summaries_builds_commit_pr_and_layers(monkeypatch):
+async def test_generate_summaries_builds_markdown_commit_pr_and_layers(monkeypatch):
     calls = []
     monkeypatch.setattr(summary_service, "ask_repo", _fake_ask_repo(calls=calls))
 
@@ -62,13 +59,37 @@ async def test_generate_summaries_builds_commit_pr_and_layers(monkeypatch):
     )
 
     assert result["status"] == "ready"
-    assert result["pr"] == "Fixes token expiry across the repo."
+    assert result["pr"] == PR_MD
     assert result["commits"][0]["sha"] == "abc1234"
+    assert result["commits"][0]["summary"] == COMMIT_MD
     assert result["commits"][0]["title"] == "fix expiry"
     flat = [path for layer in result["layers"] for path in layer["files"]]
     assert set(flat) == {"src/auth/jwt.py", "src/features/github/router.py"}
     assert all(call["keep_repo"] is True for call in calls)
     assert all(call["token"] == "tok" for call in calls)
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_prompts_have_file_list_but_no_diff_or_commit_title(monkeypatch):
+    calls = []
+    monkeypatch.setattr(summary_service, "ask_repo", _fake_ask_repo(calls=calls))
+
+    await generate_summaries(
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
+    )
+
+    for call in calls:
+        prompt = call["question"]
+        assert "src/auth/jwt.py" in prompt
+        assert "fix expiry" not in prompt
+        assert "@@" not in prompt
+        assert "-EXPIRY=7d" not in prompt
+        assert "git show abc1234:<path>" in prompt
 
 
 @pytest.mark.asyncio
@@ -107,16 +128,19 @@ async def test_missing_commit_diffs_are_reported(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_commit_summary_markdown_is_repaired(monkeypatch):
+async def test_plain_text_response_is_retried_with_markdown_reminder(monkeypatch):
     calls = []
+    commit_calls = 0
 
     async def fake(repo_id, question, **kwargs):
+        nonlocal commit_calls
         calls.append(question)
-        if "Convert the response below" in question:
-            return json.dumps({"summary": "Changed token expiry."})
         if "whole pull request" in question:
-            return json.dumps({"pr": "Fixes token expiry."})
-        return "## Changed\n\nExpiry updated."
+            return PR_MD
+        commit_calls += 1
+        if commit_calls == 1:
+            return "Changed token expiry."
+        return COMMIT_MD
 
     monkeypatch.setattr(summary_service, "ask_repo", fake)
 
@@ -129,7 +153,30 @@ async def test_commit_summary_markdown_is_repaired(monkeypatch):
     )
 
     assert result["status"] == "ready"
-    assert result["commits"][0]["summary"] == "Changed token expiry."
+    assert result["commits"][0]["summary"] == COMMIT_MD
+    assert commit_calls == 2
+    assert any("beautiful Markdown" in question for question in calls)
+
+
+@pytest.mark.asyncio
+async def test_markdown_check_applies_to_pr_summary(monkeypatch):
+    async def fake(repo_id, question, **kwargs):
+        if "whole pull request" in question:
+            return "Plain text without markdown"
+        return COMMIT_MD
+
+    monkeypatch.setattr(summary_service, "ask_repo", fake)
+
+    result = await generate_summaries(
+        SNAPSHOT,
+        repo_id="repo",
+        clone_url=None,
+        head_sha="abc1234",
+        framework="fastapi",
+    )
+
+    assert result["status"] == "failed"
+    assert result["error_type"] == "summary_generation_failed"
 
 
 @pytest.mark.asyncio
