@@ -53,6 +53,9 @@ def configure_logging():
     logging.getLogger("httpcore").setLevel("WARNING")
     logging.getLogger("sqlalchemy.engine").setLevel("WARNING")
     logging.getLogger("sqlalchemy.pool").setLevel("WARNING")
+    logging.getLogger("boto3").setLevel("WARNING")
+    logging.getLogger("botocore").setLevel("WARNING")
+    logging.getLogger("urllib3").setLevel("WARNING")
 
 
 def payload_bytes(value: object) -> int:
